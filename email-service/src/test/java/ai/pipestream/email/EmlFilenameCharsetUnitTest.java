@@ -107,7 +107,58 @@ class EmlFilenameCharsetUnitTest {
 
   @Test
   void aPercentSignThatEncodesNothingStays() {
-    RecordingSink parsed = parse("", "; filename*=''100%25 100%zz 100%4");
-    assertThat(name(parsed)).isEqualTo("100% 100%zz 100%4");
+    RecordingSink parsed = parse("", "; filename*=''%C3%BC%25%zz%4");
+    assertThat(name(parsed)).isEqualTo("\u00fc%%zz%4");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "; filename*=''",
+      "; filename*=",
+      "; filename*=\"\"",
+      "; filename*=''%20",
+      "; filename*0=\"\"",
+  })
+  void anEmptyEncodedNameDoesNotHideTheOtherName(String parameters) {
+    RecordingSink parsed = parse("; name=\"report.pdf\"", parameters);
+    assertThat(name(parsed)).isEqualTo("report.pdf");
+    assertThat(parsed.warnings).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "; filename*0=\"annual \"; filename*1=\"report.pdf\" (final)",
+      "; filename*0=\"annual \" (one; two); filename*1=\"report.pdf\"",
+      "; filename*=''annual%20report.pdf (final)",
+  })
+  void commentsAreNotPartOfAnAsciiName(String parameters) {
+    RecordingSink parsed = parse("", parameters);
+    assertThat(name(parsed)).isEqualTo("annual report.pdf");
+    assertThat(parsed.warnings).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "; filename*=''Gr%C3%BC%C3%9Fe.pdf (final)",
+      "; (a \\) b; (nested)) filename*=''Gr%C3%BC%C3%9Fe.pdf",
+      "; filename*0*=''Gr%C3%BC (one; two); filename*1*=%C3%9Fe.pdf",
+  })
+  void commentsAreNotPartOfAnEncodedName(String parameters) {
+    RecordingSink parsed = parse("", parameters);
+    assertThat(name(parsed)).isEqualTo(GERMAN);
+    assertThat(parsed.warnings).hasSize(1);
+  }
+
+  @Test
+  void parenthesesInsideQuotesAreNotAComment() {
+    RecordingSink parsed = parse("", "; filename*0*=''Gr%C3%BC%C3%9Fe; filename*1=\" (1).pdf\"");
+    assertThat(name(parsed)).isEqualTo("Gr\u00fc\u00dfe (1).pdf");
+  }
+
+  @Test
+  void aCommentBeforeThePlainNameDoesNotHideIt() {
+    RecordingSink parsed = parse("; name*=''Gr%C3%BC%C3%9Fe.pdf", "; (c) filename=plain.pdf");
+    assertThat(name(parsed)).isEqualTo("plain.pdf");
+    assertThat(parsed.warnings).isEmpty();
   }
 }

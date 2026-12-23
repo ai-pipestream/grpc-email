@@ -55,6 +55,38 @@ final class HeaderParameters {
     return parameters;
   }
 
+  /**
+   * The same with the header's comments left out, as RFC 2045 reads it.
+   * {@link #of} keeps them: it reads headers that break the grammar, where
+   * {@code filename=report (1).pdf} means what it says.
+   */
+  static HeaderParameters withoutComments(String header) {
+    StringBuilder kept = new StringBuilder(header.length());
+    boolean quoted = false;
+    int depth = 0;
+    for (int index = 0; index < header.length(); index++) {
+      char character = header.charAt(index);
+      boolean escaped = character == '\\' && (quoted || depth > 0) && index + 1 < header.length();
+      if (!escaped && character == '"' && depth == 0) {
+        quoted = !quoted;
+      } else if (!escaped && character == '(' && !quoted) {
+        depth++;
+      }
+      if (depth == 0) {
+        kept.append(character);
+        if (escaped) {
+          kept.append(header.charAt(index + 1));
+        }
+      } else if (!escaped && character == ')') {
+        depth--;
+      }
+      if (escaped) {
+        index++;
+      }
+    }
+    return of(kept.toString());
+  }
+
   /** The unquoted value of {@code name}, given in lower case, or empty when it is absent. */
   String get(String name) {
     return values.getOrDefault(name, "");

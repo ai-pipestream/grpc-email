@@ -457,8 +457,11 @@ public final class EmlParser {
   }
 
   /**
-   * The part's name when RFC 2231 wrote it without a charset, else null.
-   * Jakarta Mail would decode it with the JVM's default charset, so one
+   * The part's name when RFC 2231 wrote it without a charset and it has
+   * bytes that need one, else null: ASCII reads the same everywhere, so
+   * Jakarta Mail's own answer stands.
+   *
+   * <p>Jakarta Mail would decode it with the JVM's default charset, so one
    * message had different names on different servers. It gets the rule a
    * body without a charset gets, and its warning.
    */
@@ -469,11 +472,13 @@ public final class EmlParser {
     if (disposition.indexOf('*') < 0 && type.indexOf('*') < 0) {
       return null;
     }
-    HeaderParameters parameters = HeaderParameters.of(disposition);
+    HeaderParameters parameters = HeaderParameters.withoutComments(disposition);
     byte[] name = parameters.has("filename")
         ? parameters.bytesWithoutCharset("filename")
-        : HeaderParameters.of(type).bytesWithoutCharset("name");
-    return name == null ? null : BodyText.decode(name, "", path + "'s filename", sink).text();
+        : HeaderParameters.withoutComments(type).bytesWithoutCharset("name");
+    return name == null || BodyText.isAscii(name)
+        ? null
+        : BodyText.decode(name, "", path + "'s filename", sink).text();
   }
 
   private static String header(Part part, String name, String fallback) {
