@@ -161,4 +161,50 @@ class EmlFilenameCharsetUnitTest {
     assertThat(name(parsed)).isEqualTo("plain.pdf");
     assertThat(parsed.warnings).isEmpty();
   }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "; filename=\"report (1).pdf\"; filename*=''r%C3%A9port%20(1).pdf",
+      "; filename=\"report (1).pdf\"; filename*=''r%C3%A9port%20(1.pdf",
+      "; filename=\"report (1).pdf\"; filename*=''r%C3%A9port (1).pdf",
+      "; filename=\"report (1).pdf\"; filename*0*=''r%C3%A9; filename*1*=port%20(1).pdf",
+  })
+  void aHeaderJakartaMailRefusesKeepsItsPlainName(String parameters) {
+    RecordingSink parsed = parse("", parameters);
+    assertThat(name(parsed)).isEqualTo("report (1).pdf");
+    assertThat(parsed.warnings).isEmpty();
+  }
+
+  @Test
+  void anUnclosedCommentDoesNotHideThePlainName() {
+    RecordingSink parsed = parse("; name*=''Gr%C3%BC%C3%9Fe.pdf", " (oops; filename=plain.pdf");
+    assertThat(name(parsed)).isEqualTo("plain.pdf");
+  }
+
+  @Test
+  void aSignIsNotAHexDigit() {
+    RecordingSink parsed = parse("", "; filename*=''50%-2024.pdf");
+    assertThat(name(parsed)).isEqualTo("50%-2024.pdf");
+    assertThat(parsed.warnings).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "; filename*=''old.pdf; filename*=''Gr%C3%BC%C3%9Fe.pdf",
+      "; filename*=utf-8''old.pdf; filename*=''Gr%C3%BC%C3%9Fe.pdf",
+      "; filename*=''%C3%A9.pdf; filename*=utf-8''Gr%C3%BC%C3%9Fe.pdf",
+      "; filename=old.pdf; filename*=''Gr%C3%BC%C3%9Fe.pdf",
+      "; filename*=''%C3%A9.pdf; filename=\"=?utf-8?q?Gr=C3=BC=C3=9Fe.pdf?=\"",
+      "; filename*0*=''%C3%A9; filename*0*=''Gr%C3%BC; filename*1*=%C3%9Fe.pdf",
+      "; filename*0*=''Gr%C3%BC; filename*1*=%C3%9Fe.pdf; filename*=''%C3%A9.pdf",
+  })
+  void theLastOfSeveralNamesWinsAndSegmentsWinOverAll(String parameters) {
+    assertThat(name(parse("", parameters))).isEqualTo(GERMAN);
+  }
+
+  @Test
+  void aNameOfOnlySpacesDoesNotHideTheOtherName() {
+    RecordingSink parsed = parse("; name=\"report.pdf\"", "; filename*=''%E3%80%80");
+    assertThat(name(parsed)).isEqualTo("report.pdf");
+  }
 }

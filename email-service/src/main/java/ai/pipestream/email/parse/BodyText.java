@@ -155,7 +155,7 @@ final class BodyText {
     return charset.name().toLowerCase(Locale.ROOT);
   }
 
-  static boolean isAscii(byte[] bytes) {
+  private static boolean isAscii(byte[] bytes) {
     for (byte value : bytes) {
       if (value < 0) {
         return false;
