@@ -20,3 +20,23 @@ dependencies {
 application {
     mainClass = "ai.pipestream.email.server.GrpcEmailServer"
 }
+
+// The same tests in a JVM whose default charset is not UTF-8. What a message
+// says must not depend on how the server's JVM is configured, so nothing may
+// decode or encode with the default charset.
+val testLatin1Default by tasks.registering(Test::class) {
+    description = "Runs the tests with ISO-8859-1 as the default charset."
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    defaultCharacterEncoding = "ISO-8859-1"
+}
+
+tasks.withType<Test>().configureEach {
+    // Lets DefaultCharsetTest check that the setting reached the JVM.
+    systemProperty("test.expectedDefaultCharset", defaultCharacterEncoding ?: "UTF-8")
+}
+
+tasks.check {
+    dependsOn(testLatin1Default)
+}
