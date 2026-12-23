@@ -30,11 +30,14 @@ val testLatin1Default by tasks.registering(Test::class) {
     testClassesDirs = sourceSets["test"].output.classesDirs
     classpath = sourceSets["test"].runtimeClasspath
     defaultCharacterEncoding = "ISO-8859-1"
+    // Written out here, not read back from the line above, so that
+    // DefaultCharsetTest fails when that line is lost.
+    systemProperty("test.expectedDefaultCharset", "ISO-8859-1")
 }
 
-tasks.withType<Test>().configureEach {
-    // Lets DefaultCharsetTest check that the setting reached the JVM.
-    systemProperty("test.expectedDefaultCharset", defaultCharacterEncoding ?: "UTF-8")
+tasks.test {
+    defaultCharacterEncoding = "UTF-8"
+    systemProperty("test.expectedDefaultCharset", "UTF-8")
 }
 
 tasks.check {

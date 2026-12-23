@@ -160,7 +160,9 @@ an invented page number.
   sequence replaced by U+FFFD when it is mostly valid there, and otherwise
   read as windows-1252 or ISO-8859-1. `BodyPart.charset_detected`,
   `charset_fallback` and `undecodable_sequences` say which, with a
-  `STATE_PARTIAL` warning naming the part. Encoded words decode even
+  `STATE_PARTIAL` warning naming the part. An attachment name that RFC 2231
+  encodes without naming a charset (`filename*=''...`) is read by the same rule
+  and warns the same way. Encoded words decode even
   when a mailer glued them to the surrounding text, an unquoted filename with
   spaces survives the strict parameter grammar, and a multipart that carries
   no parts keeps its text as a plain body. Multipart nesting is walked at most
@@ -310,7 +312,10 @@ bytes: once admitted, the whole upload must finish within the upload timeout
 
 ## Tests
 
-`./gradlew test` runs 275 tests with no network and no committed binaries.
+`./gradlew test` runs 290 tests with no network and no committed binaries.
+`./gradlew build` and `./gradlew check` run them a second time with ISO-8859-1
+as the JVM's default charset (`testLatin1Default`), because what a message says
+must not depend on how the server's JVM is set up.
 Fixtures are authored in memory: Jakarta Mail writes the `.eml`, and
 `MsgFixtures` builds `.msg` bytes from the MS-OXMSG layout up (compound-file
 streams, property chunks, recipient and attachment storages, an uncompressed

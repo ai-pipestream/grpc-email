@@ -48,7 +48,7 @@ public final class EmlParser {
    *       mail.mime.ignoreunknownencoding}: {@link TransferDecoding}, after
    *       the strict decoder refuses a part.
    *   <li>{@code mail.mime.decodetext.strict}: {@link HeaderProjection#decoded}.
-   *   <li>{@code mail.mime.parameters.strict}: {@link #lenientParameter}.
+   *   <li>{@code mail.mime.parameters.strict}: {@link HeaderParameters}.
    *   <li>{@code mail.mime.decodefilename}: {@link #filename} decodes.
    * </ul>
    *
@@ -187,7 +187,7 @@ public final class EmlParser {
         sink.warn("part " + path + " " + refusal
             + "; its subtree was emitted as one opaque attachment rather than walked");
         emitAttachment(part, path, HeaderProjection.baseType(header(part, "Content-Type", "")),
-            filename(part), disposition(part), options, sink, state);
+            filename(part, path, sink), disposition(part), options, sink, state);
         return;
       }
       MimeMultipart multipart;
@@ -298,7 +298,7 @@ public final class EmlParser {
     String contentType = header(part, "Content-Type", "text/plain");
     String baseType = HeaderProjection.baseType(contentType);
     String disposition = disposition(part);
-    String filename = filename(part);
+    String filename = filename(part, path, sink);
     boolean forcedAttachment = Part.ATTACHMENT.equalsIgnoreCase(disposition);
     boolean textual = baseType.equals("text/plain") || baseType.equals("text/html");
 
@@ -434,7 +434,11 @@ public final class EmlParser {
     }
   }
 
-  private static String filename(Part part) {
+  private static String filename(Part part, String path, ParseSink sink) {
+    String named = filenameWithoutCharset(part, path, sink);
+    if (named != null) {
+      return HeaderProjection.decoded(named).trim();
+    }
     String value;
     try {
       value = part.getFileName();
@@ -444,67 +448,32 @@ public final class EmlParser {
     if (value == null || value.isBlank()) {
       // Jakarta Mail parses parameters strictly, so an unquoted filename
       // with a space in it fails the whole header and the name is lost.
-      value = lenientParameter(header(part, "Content-Disposition", ""), "filename");
+      value = HeaderParameters.of(header(part, "Content-Disposition", "")).get("filename");
       if (value.isEmpty()) {
-        value = lenientParameter(header(part, "Content-Type", ""), "name");
+        value = HeaderParameters.of(header(part, "Content-Type", "")).get("name");
       }
     }
     return HeaderProjection.decoded(value).trim();
   }
 
   /**
-   * One parameter of a structured header, read the way Jakarta Mail reads
-   * it under {@code mail.mime.parameters.strict=false}: the value runs to
-   * the next semicolon outside quotes, so {@code filename=my report.pdf}
-   * survives. Used only after the strict grammar has refused a header.
-   *
-   * @return the unquoted value, or empty when the parameter is absent
+   * The part's name when RFC 2231 wrote it without a charset, else null.
+   * Jakarta Mail would decode it with the JVM's default charset, so one
+   * message had different names on different servers. It gets the rule a
+   * body without a charset gets, and its warning.
    */
-  private static String lenientParameter(String header, String name) {
-    String unfolded = HeaderFolding.unfold(header);
-    int start = 0;
-    boolean first = true;
-    while (start <= unfolded.length()) {
-      int end = start;
-      boolean quoted = false;
-      while (end < unfolded.length()) {
-        char character = unfolded.charAt(end);
-        if (character == '\\' && quoted && end + 1 < unfolded.length()) {
-          end += 2;
-          continue;
-        }
-        if (character == '"') {
-          quoted = !quoted;
-        } else if (character == ';' && !quoted) {
-          break;
-        }
-        end++;
-      }
-      String segment = unfolded.substring(start, end);
-      int equals = segment.indexOf('=');
-      // The first segment is the type or disposition itself, never a parameter.
-      if (!first && equals > 0 && segment.substring(0, equals).trim().equalsIgnoreCase(name)) {
-        return unquote(segment.substring(equals + 1).trim());
-      }
-      first = false;
-      start = end + 1;
+  private static String filenameWithoutCharset(Part part, String path, ParseSink sink) {
+    String disposition = header(part, "Content-Disposition", "");
+    String type = header(part, "Content-Type", "");
+    // Every RFC 2231 form has an asterisk, and almost no other header does.
+    if (disposition.indexOf('*') < 0 && type.indexOf('*') < 0) {
+      return null;
     }
-    return "";
-  }
-
-  private static String unquote(String value) {
-    if (value.length() < 2 || value.charAt(0) != '"' || value.charAt(value.length() - 1) != '"') {
-      return value;
-    }
-    StringBuilder unquoted = new StringBuilder(value.length());
-    for (int index = 1; index < value.length() - 1; index++) {
-      char character = value.charAt(index);
-      if (character == '\\' && index + 1 < value.length() - 1) {
-        character = value.charAt(++index);
-      }
-      unquoted.append(character);
-    }
-    return unquoted.toString();
+    HeaderParameters parameters = HeaderParameters.of(disposition);
+    byte[] name = parameters.has("filename")
+        ? parameters.bytesWithoutCharset("filename")
+        : HeaderParameters.of(type).bytesWithoutCharset("name");
+    return name == null ? null : BodyText.decode(name, "", path + "'s filename", sink).text();
   }
 
   private static String header(Part part, String name, String fallback) {
@@ -526,7 +495,7 @@ public final class EmlParser {
       String value = new ContentType(contentType).getParameter(name);
       return value == null ? "" : value.trim();
     } catch (Exception unparseable) {
-      return lenientParameter(contentType, name);
+      return HeaderParameters.of(contentType).get(name);
     }
   }
 }
