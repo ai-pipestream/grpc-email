@@ -38,7 +38,8 @@ Build and test:
 
 ```bash
 ./gradlew build                  # compiles and runs the full test suite
-./gradlew test                   # 162 tests, no network
+./gradlew test                   # 317 tests, no network
+./gradlew check                  # the same tests under UTF-8 and ISO-8859-1 defaults
 ./gradlew :email-service:run     # listens on :50054
 buf lint
 buf breaking --against '.git#branch=main'

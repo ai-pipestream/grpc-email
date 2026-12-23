@@ -187,7 +187,7 @@ public final class EmlParser {
         sink.warn("part " + path + " " + refusal
             + "; its subtree was emitted as one opaque attachment rather than walked");
         emitAttachment(part, path, HeaderProjection.baseType(header(part, "Content-Type", "")),
-            filename(part), disposition(part), options, sink, state);
+            filename(part, path, sink), disposition(part), options, sink, state);
         return;
       }
       MimeMultipart multipart;
@@ -298,7 +298,7 @@ public final class EmlParser {
     String contentType = header(part, "Content-Type", "text/plain");
     String baseType = HeaderProjection.baseType(contentType);
     String disposition = disposition(part);
-    String filename = filename(part);
+    String filename = filename(part, path, sink);
     boolean forcedAttachment = Part.ATTACHMENT.equalsIgnoreCase(disposition);
     boolean textual = baseType.equals("text/plain") || baseType.equals("text/html");
 
@@ -434,10 +434,13 @@ public final class EmlParser {
     }
   }
 
-  private static String filename(Part part) {
+  private static String filename(Part part, String path, ParseSink sink) {
     String value;
     try {
       value = part.getFileName();
+      if (value != null) {
+        value = withoutDefaultCharset(value, part, path, sink);
+      }
     } catch (MessagingException strictGrammarRefused) {
       value = null;
     }
@@ -450,6 +453,25 @@ public final class EmlParser {
       }
     }
     return HeaderProjection.decoded(value).trim();
+  }
+
+  /**
+   * {@code name}, which Jakarta Mail read from {@code part}, unless that is
+   * an RFC 2231 name that says no charset. Jakarta Mail decodes such a name
+   * with the default charset of the JVM, so one message had different names
+   * on different servers. Here it gets the rule a body without a charset
+   * gets, and its warning.
+   */
+  private static String withoutDefaultCharset(
+      String name, Part part, String path, ParseSink sink) {
+    String disposition = header(part, "Content-Disposition", "");
+    String type = header(part, "Content-Type", "");
+    // Every RFC 2231 form has an asterisk, and almost no other header does.
+    if (disposition.indexOf('*') < 0 && type.indexOf('*') < 0) {
+      return name;
+    }
+    byte[] bytes = EncodedName.withoutCharset(disposition, type);
+    return bytes == null ? name : BodyText.decode(bytes, "", path + "'s filename", sink).text();
   }
 
   /**
