@@ -58,7 +58,9 @@ One parse runs on one virtual thread; a semaphore bounds calls in flight,
 from the first chunk read to the trailer, to protect heap. A call waiting for
 its slot is not read at all, and a cancelled call stops between parts and
 frees its slot. Format detection reads bytes only, never the advisory
-content type.
+content type. An attachment is decoded once to be counted and recognised, and
+its bytes are kept only when the client asked for them and they fit the cap;
+a TNEF container is the only one that is needed whole.
 
 ## What this process owns
 

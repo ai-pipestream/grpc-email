@@ -299,6 +299,23 @@ is simply not read: gRPC flow control leaves its bytes in the client's send
 window, so waiting callers hold no buffers. A poisoned message fails its own
 RPC and nothing else.
 
+What one `.eml` call needs, to size the bound for a container's heap:
+
+- **While uploading and parsing**: the message, once.
+- **When the upload ends**: the message twice, for the moment in which it is
+  put together in one array. A message whose header block never ends is the
+  exception: it is searched as it arrives, in an array that grows by
+  doubling, and can take up to three times its size.
+- **For an attachment**: nothing in proportion to its size when only listed.
+  Its bytes are counted as they are decoded and not kept. With
+  `include_attachment_bytes`, the decoded bytes of each attachment under
+  `GRPC_EMAIL_MAX_ATTACHMENT_MIB`, until its event has been sent.
+- **For a body part or a `winmail.dat`**: its decoded bytes, because both are
+  read as a whole.
+
+A `.msg` is held twice or more: POI reads every property, attachments
+included, into memory of its own.
+
 A client that cancels, or whose deadline passes, stops its parse at the next
 part and gives the slot back at once; nothing more is written to it. A
 client that simply stops sending mid-upload, deadline or not, is ended with
@@ -312,7 +329,7 @@ bytes: once admitted, the whole upload must finish within the upload timeout
 
 ## Tests
 
-`./gradlew test` runs 317 tests with no network and no committed binaries.
+`./gradlew test` runs 329 tests with no network and no committed binaries.
 `./gradlew build` and `./gradlew check` run them a second time with ISO-8859-1
 as the JVM's default charset (`testLatin1Default`), because what a message says
 must not depend on how the server's JVM is set up.

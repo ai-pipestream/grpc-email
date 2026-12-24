@@ -1,6 +1,7 @@
 package ai.pipestream.email.server;
 
 import ai.pipestream.email.document.EmailDocumentFold;
+import ai.pipestream.email.parse.ByteBlocks;
 import ai.pipestream.email.parse.EmailSniffer;
 import ai.pipestream.email.parse.EmlParser;
 import ai.pipestream.email.parse.HeaderProjection;
@@ -27,14 +28,12 @@ import com.google.protobuf.ByteString;
 import io.grpc.Status;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URL;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.time.Duration;
 import java.util.concurrent.ExecutorService;
@@ -381,29 +380,6 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
     }
   }
 
-  /** A buffer whose backing array can be scanned in place, without copying. */
-  private static final class Buffer extends ByteArrayOutputStream {
-    private byte[] array() {
-      return buf;
-    }
-
-    private int length() {
-      return count;
-    }
-
-    /**
-     * Hands over the bytes received and lets go of the growth array, so the
-     * parse does not run with the message held twice. When the array is
-     * already exactly full it is handed over as is, with no copy at all.
-     */
-    private byte[] take() {
-      byte[] bytes = count == buf.length ? buf : Arrays.copyOf(buf, count);
-      buf = new byte[0];
-      count = 0;
-      return bytes;
-    }
-  }
-
   /**
    * One ParseEmail call. Accumulates chunks, sniffs the format from the
    * bytes as they arrive, and emits the envelope the moment the header block
@@ -439,7 +415,7 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
     private final StreamObserver<ParseEmailResponse> responses;
     /** The same observer when a transport drives the call; null when driven directly. */
     private final ServerCallStreamObserver<ParseEmailResponse> call;
-    private final Buffer buffer = new Buffer();
+    private final ByteBlocks buffer = ByteBlocks.scannable();
     private final AtomicBoolean holdsSlot = new AtomicBoolean();
 
     /** Counts frames that made progress; a timer armed before the latest one is moot. */
@@ -703,8 +679,8 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
         return;
       }
       try {
-        // Straight into the accumulating buffer; ByteArrayOutputStream
-        // cannot actually raise the IOException the signature declares.
+        // Straight into the accumulating buffer, which cannot actually
+        // raise the IOException the signature declares.
         data.writeTo(buffer);
       } catch (IOException impossible) {
         throw new UncheckedIOException(impossible);
@@ -728,24 +704,27 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
       if (buffer.length() < EmailSniffer.ole2MagicLength()) {
         return;
       }
-      if (EmailSniffer.isOle2(buffer.array(), buffer.length())) {
+      if (EmailSniffer.isOle2(buffer.scanned(), buffer.length())) {
         ole2 = true;
         formatDecided = true;
+        buffer.endScannable();
         return;
       }
       int headerLength =
-          EmailSniffer.headerBlockLength(buffer.array(), buffer.length(), scanFrom);
+          EmailSniffer.headerBlockLength(buffer.scanned(), buffer.length(), scanFrom);
       if (headerLength < 0) {
         scanFrom = EmailSniffer.rescanFrom(buffer.length());
         return;
       }
       headerBlockFound = true;
       formatDecided = true;
-      if (!EmailSniffer.looksLikeHeaderBlock(buffer.array(), headerLength)) {
+      byte[] scanned = buffer.scanned();
+      buffer.endScannable();
+      if (!EmailSniffer.looksLikeHeaderBlock(scanned, headerLength)) {
         return;
       }
       sink.info(HeaderProjection.project(
-          HeaderProjection.read(buffer.array(), headerLength),
+          HeaderProjection.read(scanned, headerLength),
           options.documentId(),
           EmailFormat.EMAIL_FORMAT_EML,
           sink::warn));

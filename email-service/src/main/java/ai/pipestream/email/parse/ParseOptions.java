@@ -1,7 +1,7 @@
 package ai.pipestream.email.parse;
 
 import ai.pipestream.email.v1.Attachment;
-import com.google.protobuf.ByteString;
+import com.google.protobuf.UnsafeByteOperations;
 
 /**
  * Per-parse knobs, already reconciled against the server's own limits. The
@@ -35,29 +35,44 @@ public record ParseOptions(
     return listAttachments || includeAttachmentBytes;
   }
 
+  /** How large an attachment's payload may be and still be kept for the client. */
+  long payloadLimit() {
+    return includeAttachmentBytes ? maxAttachmentBytes : PayloadProbe.KEEP_NOTHING;
+  }
+
   /**
    * Puts the payload on an attachment when the client asked for bytes and
    * they fit the per-attachment cap; a payload over the cap is described
    * without its bytes, and the sink is told why.
    */
+  void attachPayload(Attachment.Builder attachment, PayloadProbe payload, ParseSink sink) {
+    if (carriesPayload(attachment, payload.size(), sink)) {
+      attachment.setData(payload.takeBytes());
+    }
+  }
+
+  /** The same, for a payload that is already an array, which nothing may write to again. */
   void attachPayload(Attachment.Builder attachment, byte[] payload, ParseSink sink) {
     attachPayload(attachment, payload, 0, payload.length, sink);
   }
 
-  /**
-   * The same, for a payload that is a slice of a larger buffer: the slice is
-   * copied once, straight into the attachment, and only when bytes were asked for.
-   */
+  /** The same, for a payload that is a slice of such an array: it is shared, not copied. */
   void attachPayload(
       Attachment.Builder attachment, byte[] source, int offset, int length, ParseSink sink) {
+    if (carriesPayload(attachment, length, sink)) {
+      attachment.setData(UnsafeByteOperations.unsafeWrap(source, offset, length));
+    }
+  }
+
+  private boolean carriesPayload(Attachment.Builder attachment, long size, ParseSink sink) {
     if (!includeAttachmentBytes) {
-      return;
+      return false;
     }
-    if (length <= maxAttachmentBytes) {
-      attachment.setData(ByteString.copyFrom(source, offset, length));
-    } else {
-      sink.warn("attachment " + attachment.getIndex() + " (" + length
+    if (size > maxAttachmentBytes) {
+      sink.warn("attachment " + attachment.getIndex() + " (" + size
           + " bytes) exceeds the per-attachment cap; described without its bytes");
+      return false;
     }
+    return true;
   }
 }
