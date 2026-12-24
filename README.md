@@ -329,7 +329,7 @@ bytes: once admitted, the whole upload must finish within the upload timeout
 
 ## Tests
 
-`./gradlew test` runs 329 tests with no network and no committed binaries.
+`./gradlew test` runs 330 tests with no network and no committed binaries.
 `./gradlew build` and `./gradlew check` run them a second time with ISO-8859-1
 as the JVM's default charset (`testLatin1Default`), because what a message says
 must not depend on how the server's JVM is set up.

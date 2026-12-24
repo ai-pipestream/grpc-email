@@ -48,6 +48,14 @@ class AttachmentMemoryTest {
         .containsExactly("attachment large.pdf " + SmallHeapParse.ATTACHMENT_BYTES + " 0");
   }
 
+  @Test
+  @DisplayName("small attachments the caller keeps do not keep something large with them")
+  void keptBytesKeepNothingElse() throws Exception {
+    assertThat(run("64m", "many-small")).containsExactly("10000 attachments, 200000 bytes");
+    int each = TnefFixtures.ORDER_BYTES.length + TnefFixtures.SEAL_BYTES.length;
+    assertThat(run("96m", "slices")).containsExactly("40 attachments, " + 20 * each + " bytes");
+  }
+
   /** What the program printed; it must have ended well. */
   private List<String> run(String heap, String mode) throws IOException, InterruptedException {
     Path output = directory.resolve(mode + ".txt");

@@ -1,6 +1,7 @@
 package ai.pipestream.email.parse;
 
 import ai.pipestream.email.v1.Attachment;
+import com.google.protobuf.ByteString;
 import com.google.protobuf.UnsafeByteOperations;
 
 /**
@@ -56,11 +57,16 @@ public record ParseOptions(
     attachPayload(attachment, payload, 0, payload.length, sink);
   }
 
-  /** The same, for a payload that is a slice of such an array: it is shared, not copied. */
+  /**
+   * The same, for a payload that is a slice of such an array. The whole array
+   * is shared; a part of it is copied, or it would keep all of the array alive.
+   */
   void attachPayload(
       Attachment.Builder attachment, byte[] source, int offset, int length, ParseSink sink) {
     if (carriesPayload(attachment, length, sink)) {
-      attachment.setData(UnsafeByteOperations.unsafeWrap(source, offset, length));
+      attachment.setData(length == source.length
+          ? UnsafeByteOperations.unsafeWrap(source)
+          : ByteString.copyFrom(source, offset, length));
     }
   }
 

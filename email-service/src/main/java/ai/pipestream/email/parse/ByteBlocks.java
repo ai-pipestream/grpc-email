@@ -133,13 +133,19 @@ public final class ByteBlocks extends OutputStream {
     return all;
   }
 
-  /** Hands every byte over without copying any, and forgets them. */
+  /**
+   * Hands every byte over and forgets them. Full blocks are shared; the last
+   * one is copied unless it is full too, or its unused end would live as long
+   * as the bytes, which for a small payload is most of the block.
+   */
   ByteString takeByteString() {
     List<ByteString> parts = new ArrayList<>(full.size() + 1);
     for (byte[] earlier : full) {
       parts.add(UnsafeByteOperations.unsafeWrap(earlier));
     }
-    parts.add(UnsafeByteOperations.unsafeWrap(block, 0, used));
+    parts.add(used == block.length
+        ? UnsafeByteOperations.unsafeWrap(block)
+        : ByteString.copyFrom(block, 0, used));
     full.clear();
     block = new byte[0];
     used = 0;

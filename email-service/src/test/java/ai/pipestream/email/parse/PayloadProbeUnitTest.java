@@ -134,6 +134,13 @@ class PayloadProbeUnitTest {
         assertThat(blocks.length()).isEqualTo(payload.length);
         assertThat(blocks.take()).isEqualTo(payload);
         assertThat(blocks.length()).isZero();
+
+        ByteBlocks shared = ByteBlocks.unscanned();
+        for (int from = 0; from < payload.length; from += Math.max(step, 5_000)) {
+          shared.write(payload, from, Math.min(Math.max(step, 5_000), payload.length - from));
+        }
+        assertThat(shared.takeByteString()).isEqualTo(ByteString.copyFrom(payload));
+        assertThat(shared.length()).isZero();
       }
     }
   }

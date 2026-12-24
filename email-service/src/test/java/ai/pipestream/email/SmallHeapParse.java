@@ -11,8 +11,8 @@ import ai.pipestream.email.v1.ParseEmailResponse;
 import com.google.protobuf.UnsafeByteOperations;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -20,7 +20,8 @@ import java.util.concurrent.Executors;
 /**
  * The program {@link AttachmentMemoryTest} runs in a JVM of its own, with a
  * heap too small to hold a message and its decoded attachment together. It
- * parses one message of about 60 MiB that carries one base64 attachment and
+ * parses one message of about 60 MiB that carries one base64 attachment, or
+ * messages whose small attachments come out of something large, and
  * prints what came out, or dies of the {@code OutOfMemoryError}.
  */
 final class SmallHeapParse {
@@ -54,6 +55,8 @@ final class SmallHeapParse {
       // decoder refuses the part after having read all of it.
       case "parser-damaged" -> parser(encodedLength() - 2);
       case "service" -> service();
+      case "many-small" -> manySmall();
+      case "slices" -> slices();
       default -> throw new IllegalArgumentException(arguments[0]);
     }
   }
@@ -91,6 +94,46 @@ final class SmallHeapParse {
     EmlParser.parse(message,
         new ParseOptions("small-heap", "", "", true, false, 32L * 1024 * 1024), sink);
     print(sink.attachments, sink.warnings);
+  }
+
+  private static ParseOptions withBytes() {
+    return new ParseOptions("small-heap", "", "", true, true, 1024 * 1024);
+  }
+
+  /** 10,000 attachments of 20 bytes, all kept by the caller. */
+  private static void manySmall() {
+    StringBuilder message = new StringBuilder(
+        "From: a@example.com\r\nMIME-Version: 1.0\r\n"
+        + "Content-Type: multipart/mixed; boundary=\"edge\"\r\n\r\n");
+    for (int index = 0; index < 10_000; index++) {
+      message.append("--edge\r\nContent-Type: application/pdf\r\n"
+          + "Content-Disposition: attachment; filename=\"a.pdf\"\r\n"
+          + "Content-Transfer-Encoding: base64\r\n\r\n"
+          + "QUFBQUFBQUFBQUFBQUFBQUFBQUE=\r\n");
+    }
+    message.append("--edge--\r\n");
+    RecordingSink sink = new RecordingSink();
+    EmlParser.parse(
+        message.toString().getBytes(StandardCharsets.US_ASCII), withBytes(), sink);
+    printTotal(sink.attachments);
+  }
+
+  /** The two small attachments of each of 20 TNEF containers of 8 MiB, kept by the caller. */
+  private static void slices() throws Exception {
+    byte[] small = TnefFixtures.winmailDat(true);
+    List<Attachment> kept = new ArrayList<>();
+    for (int round = 0; round < 20; round++) {
+      RecordingSink sink = new RecordingSink();
+      EmlParser.parse(EmlFixtures.tnefOnly(Arrays.copyOf(small, 8 * 1024 * 1024)),
+          withBytes(), sink);
+      kept.addAll(sink.attachments);
+    }
+    printTotal(kept);
+  }
+
+  private static void printTotal(List<Attachment> attachments) {
+    long bytes = attachments.stream().mapToLong(kept -> kept.getData().size()).sum();
+    System.out.println(attachments.size() + " attachments, " + bytes + " bytes");
   }
 
   private static void service() throws InterruptedException {
