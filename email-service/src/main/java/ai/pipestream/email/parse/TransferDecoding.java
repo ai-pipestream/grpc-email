@@ -5,15 +5,15 @@ import jakarta.mail.Part;
 import jakarta.mail.internet.MimeBodyPart;
 import jakarta.mail.internet.MimeMessage;
 import jakarta.mail.internet.MimeUtility;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import org.eclipse.angus.mail.util.UUDecoderStream;
 
 /**
@@ -35,31 +35,13 @@ import org.eclipse.angus.mail.util.UUDecoderStream;
  */
 final class TransferDecoding {
 
-  /**
-   * What could be recovered from one part.
-   *
-   * @param bytes the decoded payload, as much of it as survived
-   * @param damage what was wrong with the encoding; absent when the
-   *     encoding itself was sound (the strict failure lay elsewhere, for
-   *     example in the charset)
-   */
-  record Recovered(byte[] bytes, Optional<String> damage) {
-
-    /** Bytes whose encoding was sound. */
-    static Recovered sound(byte[] bytes) {
-      return new Recovered(bytes, Optional.empty());
-    }
-
-    /** Bytes that survived a damaged encoding, and what the damage was. */
-    static Recovered damaged(byte[] bytes, String damage) {
-      return new Recovered(bytes, Optional.of(damage));
-    }
-  }
-
   /** Base64 alphabet value per byte; {@link #NOT_BASE64} or {@link #PAD} otherwise. */
   private static final byte[] BASE64_VALUES = base64Values();
   private static final byte NOT_BASE64 = -1;
   private static final byte PAD = -2;
+
+  private static final int BUFFER = 16 * 1024;
+  private static final Set<String> UUENCODE = Set.of("uuencode", "x-uuencode", "x-uue");
 
   private TransferDecoding() {}
 
@@ -75,25 +57,36 @@ final class TransferDecoding {
   }
 
   /**
-   * Decodes the part's raw content with tolerant decoders.
+   * Decodes the part's raw content with tolerant decoders, writing as much of
+   * the payload as survived to {@code out} as it is decoded.
    *
+   * @return what was wrong with the encoding; empty when the encoding itself
+   *     was sound (the strict failure lay elsewhere, for example in the
+   *     charset)
    * @throws MessagingException when the part has no raw content to read
    * @throws IOException when the raw content cannot be read at all
    */
-  static Recovered recover(Part part) throws MessagingException, IOException {
+  static Optional<String> recover(Part part, OutputStream out)
+      throws MessagingException, IOException {
     String encoding = encoding(part);
-    byte[] raw;
-    try (InputStream stream = rawStream(part)) {
-      raw = stream.readAllBytes();
+    if (UUENCODE.contains(encoding)) {
+      return uudecode(part, out);
     }
-    return switch (encoding) {
-      case "", "7bit", "8bit", "binary" -> Recovered.sound(raw);
-      case "base64" -> base64(raw);
-      case "quoted-printable" -> quotedPrintable(raw);
-      case "uuencode", "x-uuencode", "x-uue" -> uudecode(raw);
-      default -> Recovered.damaged(raw, "unknown Content-Transfer-Encoding '" + encoding
-          + "'; the bytes were kept undecoded");
-    };
+    try (InputStream raw = rawStream(part)) {
+      return switch (encoding) {
+        case "", "7bit", "8bit", "binary" -> {
+          raw.transferTo(out);
+          yield Optional.empty();
+        }
+        case "base64" -> base64(raw, out);
+        case "quoted-printable" -> quotedPrintable(raw, out);
+        default -> {
+          raw.transferTo(out);
+          yield Optional.of("unknown Content-Transfer-Encoding '" + encoding
+              + "'; the bytes were kept undecoded");
+        }
+      };
+    }
   }
 
   /**
@@ -104,46 +97,54 @@ final class TransferDecoding {
    * determine, and data that resumes after padding (two encoded runs pasted
    * together) decodes as the second run it is.
    */
-  static Recovered base64(byte[] encoded) {
-    ByteArrayOutputStream out = new ByteArrayOutputStream(encoded.length / 4 * 3 + 3);
+  private static Optional<String> base64(InputStream encoded, OutputStream out)
+      throws IOException {
+    byte[] in = new byte[BUFFER];
+    // Fewer bytes come out than characters go in; three more characters can
+    // be held over from the read before.
+    byte[] decoded = new byte[BUFFER + 3];
     int bits = 0;
     int held = 0;
     boolean inPadding = false;
     boolean strayPadding = false;
     boolean resumed = false;
     boolean dangling = false;
-    for (byte b : encoded) {
-      int value = BASE64_VALUES[b & 0xFF];
-      if (value == PAD) {
-        if (held == 0 && !inPadding) {
-          strayPadding = true;
+    for (int read = encoded.read(in); read >= 0; read = encoded.read(in)) {
+      int filled = 0;
+      for (int index = 0; index < read; index++) {
+        int value = BASE64_VALUES[in[index] & 0xFF];
+        if (value == PAD) {
+          if (held == 0 && !inPadding) {
+            strayPadding = true;
+          }
+          dangling |= held == 1;
+          filled = putPartial(decoded, filled, bits, held);
+          bits = 0;
+          held = 0;
+          inPadding = true;
+          continue;
         }
-        dangling |= held == 1;
-        flushPartial(out, bits, held);
-        bits = 0;
-        held = 0;
-        inPadding = true;
-        continue;
+        if (value == NOT_BASE64) {
+          continue;
+        }
+        if (inPadding) {
+          resumed = true;
+          inPadding = false;
+        }
+        bits = (bits << 6) | value;
+        if (++held == 4) {
+          decoded[filled++] = (byte) (bits >> 16);
+          decoded[filled++] = (byte) (bits >> 8);
+          decoded[filled++] = (byte) bits;
+          bits = 0;
+          held = 0;
+        }
       }
-      if (value == NOT_BASE64) {
-        continue;
-      }
-      if (inPadding) {
-        resumed = true;
-        inPadding = false;
-      }
-      bits = (bits << 6) | value;
-      if (++held == 4) {
-        out.write(bits >> 16);
-        out.write(bits >> 8);
-        out.write(bits);
-        bits = 0;
-        held = 0;
-      }
+      out.write(decoded, 0, filled);
     }
     boolean truncated = held > 1;
     dangling |= held == 1;
-    flushPartial(out, bits, held);
+    out.write(decoded, 0, putPartial(decoded, 0, bits, held));
 
     List<String> damage = new ArrayList<>();
     if (truncated) {
@@ -159,26 +160,31 @@ final class TransferDecoding {
       damage.add("data resumes after padding");
     }
     return damage.isEmpty()
-        ? Recovered.sound(out.toByteArray())
-        : Recovered.damaged(out.toByteArray(),
-            "damaged base64 (" + String.join("; ", damage) + ")");
+        ? Optional.empty()
+        : Optional.of("damaged base64 (" + String.join("; ", damage) + ")");
   }
 
-  /** The bytes a group of two or three base64 characters fully determines. */
-  private static void flushPartial(ByteArrayOutputStream out, int bits, int held) {
+  /**
+   * Puts the bytes a group of two or three base64 characters fully determines
+   * at {@code at}, and returns the index after them.
+   */
+  private static int putPartial(byte[] decoded, int at, int bits, int held) {
+    int next = at;
     if (held == 2) {
-      out.write(bits >> 4);
+      decoded[next++] = (byte) (bits >> 4);
     } else if (held == 3) {
-      out.write(bits >> 10);
-      out.write(bits >> 2);
+      decoded[next++] = (byte) (bits >> 10);
+      decoded[next++] = (byte) (bits >> 2);
     }
+    return next;
   }
 
   /** Quoted-printable never fails strictly: Jakarta Mail's decoder keeps a bad escape as is. */
-  private static Recovered quotedPrintable(byte[] raw) throws MessagingException, IOException {
-    try (InputStream decoded =
-             MimeUtility.decode(new ByteArrayInputStream(raw), "quoted-printable")) {
-      return Recovered.sound(decoded.readAllBytes());
+  private static Optional<String> quotedPrintable(InputStream raw, OutputStream out)
+      throws MessagingException, IOException {
+    try (InputStream decoded = MimeUtility.decode(raw, "quoted-printable")) {
+      decoded.transferTo(out);
+      return Optional.empty();
     }
   }
 
@@ -186,18 +192,22 @@ final class TransferDecoding {
    * uudecode strictly first, so a sound body is reported as sound, then with
    * Jakarta Mail's own tolerance (the per-stream form of
    * {@code mail.mime.uudecode.ignoreerrors} and
-   * {@code mail.mime.uudecode.ignoremissingbeginend}).
+   * {@code mail.mime.uudecode.ignoremissingbeginend}). The strict pass only
+   * looks: what it decoded before it failed must not reach {@code out}.
    */
-  private static Recovered uudecode(byte[] raw) throws IOException {
-    try (InputStream strict = new UUDecoderStream(new ByteArrayInputStream(raw), false, false)) {
-      return Recovered.sound(strict.readAllBytes());
+  private static Optional<String> uudecode(Part part, OutputStream out)
+      throws MessagingException, IOException {
+    Optional<String> damage = Optional.empty();
+    try (InputStream strict = new UUDecoderStream(rawStream(part), false, false)) {
+      strict.transferTo(OutputStream.nullOutputStream());
     } catch (IOException malformed) {
-      try (InputStream tolerant =
-               new UUDecoderStream(new ByteArrayInputStream(raw), true, true)) {
-        return Recovered.damaged(tolerant.readAllBytes(),
-            "damaged uuencoding (" + malformed.getMessage() + ")");
-      }
+      damage = Optional.of("damaged uuencoding (" + malformed.getMessage() + ")");
     }
+    boolean tolerate = damage.isPresent();
+    try (InputStream decoded = new UUDecoderStream(rawStream(part), tolerate, tolerate)) {
+      decoded.transferTo(out);
+    }
+    return damage;
   }
 
   /** The declared transfer encoding, lowercased, or empty when none was declared. */

@@ -48,7 +48,7 @@ final class TnefContainer {
   private static final byte[] SIGNATURE = {0x78, (byte) 0x9F, 0x3E, 0x22};
 
   /** Signature plus the two-byte legacy key that follows it. */
-  private static final int HEADER_LENGTH = 6;
+  static final int HEADER_LENGTH = 6;
 
   /** Level byte, attribute id and type, length: what precedes each record's data. */
   private static final int RECORD_HEADER_LENGTH = 9;

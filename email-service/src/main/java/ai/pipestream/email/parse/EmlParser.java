@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 
@@ -342,13 +343,15 @@ public final class EmlParser {
       ParseOptions options,
       ParseSink sink,
       WalkState state) {
-    byte[] payload = payload(part, path, sink);
-    if (TnefContainer.isTnef(payload)) {
+    PayloadProbe payload = payload(part, path, options.payloadLimit(), sink);
+    byte[] container = null;
+    if (payload.isContainer()) {
       // A winmail.dat is a container, not an attachment anyone can open:
       // its attachments, and its body when the message has none, take its
       // place. Detected by signature, whatever the part was labelled.
+      container = payload.takeArray();
       TnefContainer.Unpacked unpacked = TnefContainer.unpack(
-          payload, path, !state.bodyEmitted, options, sink, () -> state.attachments++);
+          container, path, !state.bodyEmitted, options, sink, () -> state.attachments++);
       if (unpacked.readable()) {
         state.bodyEmitted |= unpacked.emittedBody();
         return;
@@ -365,10 +368,14 @@ public final class EmlParser {
         .setPartId(path)
         .setFilename(filename)
         .setContentType(baseType)
-        .setSizeBytes(payload.length)
+        .setSizeBytes(payload.size())
         .setContentId(HeaderProjection.stripAngles(header(part, "Content-ID", "")))
         .setInline(Part.INLINE.equalsIgnoreCase(disposition));
-    options.attachPayload(attachment, payload, sink);
+    if (container == null) {
+      options.attachPayload(attachment, payload, sink);
+    } else {
+      options.attachPayload(attachment, container, sink);
+    }
     sink.attachment(attachment.build());
   }
 
@@ -383,36 +390,45 @@ public final class EmlParser {
     try (InputStream stream = part.getInputStream()) {
       return stream.readAllBytes();
     } catch (IOException | MessagingException | RuntimeException refused) {
-      TransferDecoding.Recovered recovered;
+      ByteBlocks decoded = ByteBlocks.unscanned();
+      Optional<String> damage;
       try {
-        recovered = TransferDecoding.recover(part);
+        damage = TransferDecoding.recover(part, decoded);
       } catch (IOException | MessagingException unreadable) {
         throw new InvalidEmailException(
             "unreadable body at part " + path + ": " + unreadable.getMessage(), unreadable);
       }
-      recovered.damage().ifPresent(damage ->
-          sink.warn("part " + path + " has a " + damage + "; the text that decoded was kept"));
-      return recovered.bytes();
+      damage.ifPresent(what ->
+          sink.warn("part " + path + " has a " + what + "; the text that decoded was kept"));
+      return decoded.take();
     }
   }
 
-  private static byte[] payload(Part part, String path, ParseSink sink) {
+  /**
+   * Decodes an attachment into a probe that keeps up to {@code keepUpTo} of
+   * its bytes, or all of a TNEF container. A damaged transfer encoding must not cost the bytes that did
+   * decode: a truncated attachment is still mostly the attachment.
+   */
+  private static PayloadProbe payload(
+      Part part, String path, long keepUpTo, ParseSink sink) {
     try (InputStream stream = part.getInputStream()) {
-      return stream.readAllBytes();
+      PayloadProbe probe = PayloadProbe.keepingUpTo(keepUpTo);
+      stream.transferTo(probe);
+      return probe;
     } catch (IOException | MessagingException refused) {
-      // A damaged transfer encoding must not cost the bytes that did decode:
-      // a truncated attachment is still mostly the attachment.
       try {
-        TransferDecoding.Recovered recovered = TransferDecoding.recover(part);
+        // A fresh probe: the refused one counted what came before the damage.
+        PayloadProbe probe = PayloadProbe.keepingUpTo(keepUpTo);
+        Optional<String> damage = TransferDecoding.recover(part, probe);
         sink.warn("attachment payload at part " + path + " has a "
-            + recovered.damage().orElse("transfer encoding Jakarta Mail refused ("
+            + damage.orElse("transfer encoding Jakarta Mail refused ("
                 + refused.getMessage() + ")")
-            + "; kept the " + recovered.bytes().length + " bytes that decoded");
-        return recovered.bytes();
+            + "; kept the " + probe.size() + " bytes that decoded");
+        return probe;
       } catch (IOException | MessagingException unreadable) {
         sink.warn("attachment payload at part " + path + " is unreadable: "
             + unreadable.getMessage());
-        return new byte[0];
+        return PayloadProbe.keepingUpTo(keepUpTo);
       }
     }
   }
