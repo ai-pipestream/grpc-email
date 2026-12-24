@@ -26,6 +26,7 @@ import ai.pipestream.email.v1.ParseStatus;
 import ai.pipestream.email.v1.UiInfo;
 import com.google.protobuf.ByteString;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
@@ -265,6 +266,7 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
     private final ParseOptions options;
     private final EmailDocumentFold fold;
     private final BooleanSupplier cancelled;
+    private final OutboundPace pace;
     private final List<String> warnings = new ArrayList<>();
     /** Warnings past {@link #MAX_WARNINGS}, counted but not kept. */
     private long suppressedWarnings;
@@ -278,7 +280,9 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
         StreamObserver<ParseEmailResponse> responses,
         ParseOptions options,
         boolean emitDocument,
-        BooleanSupplier cancelled) {
+        BooleanSupplier cancelled,
+        OutboundPace pace) {
+      this.pace = pace;
       this.responses = responses;
       this.options = options;
       this.cancelled = cancelled;
@@ -293,9 +297,19 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
       if (fold != null) {
         fold.consume(event);
       }
+      send(event);
+    }
+
+    private void send(ParseEmailResponse event) {
+      pace.sent(event.getSerializedSize());
       responses.onNext(event);
     }
 
+    /**
+     * The envelope, alone, goes out without waiting for the client to have
+     * read anything: it is the first event, and for an .eml it is written on
+     * the thread that takes the upload in.
+     */
     @Override
     public synchronized void info(EmailInfo info) {
       if (infoSent) {
@@ -307,6 +321,7 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
 
     @Override
     public synchronized void bodyPart(BodyPart part) {
+      pace.awaitRoom();
       bodyParts++;
       emit(ParseEmailResponse.newBuilder().setBodyPart(part).build());
     }
@@ -316,6 +331,7 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
       attachments++;
       attachmentBytes += attachment.getSizeBytes();
       if (options.emitAttachments()) {
+        pace.awaitRoom();
         emit(ParseEmailResponse.newBuilder().setAttachment(attachment).build());
       }
     }
@@ -349,7 +365,9 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
      * Closes the stream: the trailer is built first, folded so the projection
      * has seen the whole stream, then the document goes out ahead of it. The
      * status stays last, because its arrival is what makes the parse a
-     * success and nothing may follow it.
+     * success and nothing may follow it. It waits until the client has taken
+     * the events before it, because the call gives its slot back right after,
+     * and nothing would count what it still held then.
      *
      * <p>The message bytes come in whole rather than as a length because the
      * fold fingerprints them for {@code DocumentOrigin.binary_hash}. They are
@@ -373,9 +391,11 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
       if (fold != null) {
         fold.consume(trailer);
         fold.sourceBytes(message);
-        responses.onNext(ParseEmailResponse.newBuilder().setDocument(fold.take()).build());
+        pace.awaitRoom();
+        send(ParseEmailResponse.newBuilder().setDocument(fold.take()).build());
       }
-      responses.onNext(trailer);
+      pace.awaitRoom();
+      send(trailer);
       metrics.contentEmitted(bodyParts, attachments);
     }
   }
@@ -409,6 +429,11 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
    * trickles a byte at a time cannot hold a slot for longer than that. The
    * request callbacks and the timers share this object's monitor, so a timer
    * never ends a call in the middle of taking a frame in.
+   *
+   * <p>The parse waits for its client too ({@link OutboundPace}): it sends the
+   * next event only once the transport has room for it, and it keeps the slot
+   * while it waits. A client that stops reading is ended with
+   * DEADLINE_EXCEEDED as well.
    */
   private final class Upload implements StreamObserver<ParseEmailRequest> {
 
@@ -417,6 +442,7 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
     private final ServerCallStreamObserver<ParseEmailResponse> call;
     private final ByteBlocks buffer = ByteBlocks.scannable();
     private final AtomicBoolean holdsSlot = new AtomicBoolean();
+    private final OutboundPace pace;
 
     /** Counts frames that made progress; a timer armed before the latest one is moot. */
     private long frameGeneration;
@@ -442,12 +468,16 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
       this.call = responses instanceof ServerCallStreamObserver<ParseEmailResponse> server
           ? server
           : null;
+      // Driven directly there is no transport that could be behind.
+      this.pace = new OutboundPace(
+          () -> call == null || call.isReady(), () -> cancelled, idleTimeout);
     }
 
     /** Wires cancellation and flow control; called before the call starts. */
     private Upload attach() {
       if (call != null) {
         call.setOnCancelHandler(this::cancel);
+        call.setOnReadyHandler(pace::changed);
         call.disableAutoRequest();
         // The options message is read straight away; chunks wait for a slot.
         armIdleTimer();
@@ -566,7 +596,7 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
           listAttachments(wire),
           wire.getIncludeAttachmentBytes(),
           maxAttachmentBytes);
-      sink = new Sink(responses, options, wire.getEmitDocument(), () -> cancelled);
+      sink = new Sink(responses, options, wire.getEmitDocument(), () -> cancelled, pace);
       admit();
     }
 
@@ -624,6 +654,7 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
      */
     private void cancel() {
       cancelled = true;
+      pace.changed();
       stopUploadTimer();
       if (!parseScheduled) {
         releaseSlot();
@@ -808,6 +839,8 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
             Status.UNIMPLEMENTED.withDescription(unsupported.getMessage());
         case InvalidEmailException invalid ->
             Status.INVALID_ARGUMENT.withDescription(invalid.getMessage());
+        // The client did not read, or the server is going away.
+        case StatusRuntimeException ended -> ended.getStatus();
         // The walk caps its own nesting, so this is a library recursing on
         // hostile structure: still the input's doing.
         case StackOverflowError tooDeep ->
