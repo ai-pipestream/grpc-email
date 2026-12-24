@@ -101,6 +101,57 @@ class PayloadProbeUnitTest {
   }
 
   @Test
+  @DisplayName("a container is kept whole however it arrives and whatever the limit, a near one is not")
+  void keepsContainers() {
+    byte[] container = random(50_000);
+    byte[] signature = {0x78, (byte) 0x9F, 0x3E, 0x22};
+    System.arraycopy(signature, 0, container, 0, signature.length);
+    for (long limit : new long[] {PayloadProbe.KEEP_NOTHING, 0, 3, 10, 100_000}) {
+      for (int step : new int[] {1, 5, 7, container.length}) {
+        PayloadProbe probe = PayloadProbe.keepingUpTo(limit);
+        for (int at = 0; at < container.length; at += step) {
+          probe.write(container, at, Math.min(step, container.length - at));
+        }
+        assertThat(probe.isContainer()).isTrue();
+        assertThat(probe.size()).isEqualTo(container.length);
+        assertThat(probe.takeArray()).as("limit %s, step %s", limit, step).isEqualTo(container);
+      }
+    }
+    // The signature alone is no container.
+    PayloadProbe shorter = PayloadProbe.keepingUpTo(PayloadProbe.KEEP_NOTHING);
+    shorter.write(container, 0, signature.length);
+    assertThat(shorter.isContainer()).isFalse();
+    assertThat(shorter.isKept()).isFalse();
+    container[3]++;
+    PayloadProbe other = PayloadProbe.keepingUpTo(PayloadProbe.KEEP_NOTHING);
+    other.write(container, 0, container.length);
+    assertThat(other.isContainer()).isFalse();
+    assertThat(other.isKept()).isFalse();
+  }
+
+  @Test
+  @DisplayName("nothing is held before the first byte, and a length that fills its blocks is whole")
+  void emptyAndExactBlocks() {
+    assertThat(ByteBlocks.scannable().scanned()).isEmpty();
+    byte[] payload = random(600_000);
+    int[] edges = new int[8];
+    int count = 0;
+    // Blocks as they grow: 8 KiB, then as much as is there, up to the largest.
+    for (int edge = 8 * 1024; edge <= payload.length && count < edges.length;
+        edge += Math.min(edge, 256 * 1024 - 64)) {
+      edges[count++] = edge;
+    }
+    assertThat(count).isGreaterThan(5);
+    for (int edge : Arrays.copyOf(edges, count)) {
+      for (int length = edge - 1; length <= edge + 1; length++) {
+        ByteBlocks blocks = ByteBlocks.unscanned();
+        blocks.write(payload, 0, length);
+        assertThat(Arrays.equals(blocks.take(), Arrays.copyOf(payload, length))).isTrue();
+      }
+    }
+  }
+
+  @Test
   @DisplayName("the head is right however the bytes arrive, and short when they are few")
   void headAcrossWrites() {
     byte[] payload = random(40);
@@ -204,6 +255,15 @@ class PayloadProbeUnitTest {
   }
 
   @Test
+  @DisplayName("bytes above 127 in damaged base64 are skipped like any other stray byte")
+  void strayHighBytes() {
+    String body = "QU\u00e9JD\u00e4REU"; // "ABCDE", and its last group is cut short.
+    Listing listing = parse("base64", body, true, 1000);
+    assertThat(listing.attachments.getFirst().getData().toStringUtf8()).isEqualTo("ABCDE");
+    assertThat(listing.warnings).anyMatch(warning -> warning.contains("damaged base64"));
+  }
+
+  @Test
   @DisplayName("damaged uuencoding keeps each decoded byte once, though it is read twice")
   void damagedUuencoding() {
     // "Cat" on every line, more of it than is copied in one go; the end line
@@ -233,7 +293,7 @@ class PayloadProbeUnitTest {
     Attachment kept = parse("base64", body, true, 1000).attachments.getFirst();
     assertThat(kept.getData()).isEqualTo(ByteString.copyFrom(payload));
 
-    // Cut mid-group and read twice, since nobody asked for the bytes.
+    // Cut mid-group, and nobody asked for the bytes.
     Listing cut = parse("base64", body.substring(0, body.length() - 2), false, 1000);
     assertThat(cut.attachments.getFirst().getSizeBytes()).isEqualTo(898);
     assertThat(cut.attachments.getFirst().getData().isEmpty()).isTrue();

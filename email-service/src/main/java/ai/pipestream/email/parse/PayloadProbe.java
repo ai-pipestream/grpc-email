@@ -9,11 +9,13 @@ import java.util.Objects;
  * Where an attachment's bytes go as they are decoded. It counts them and keeps
  * the first few, which is all a listing needs; the rest are kept only when the
  * caller will use them and they stay within its limit. The first byte past the
- * limit drops what was kept, and the counting goes on.
+ * limit drops what was kept, and the counting goes on. A TNEF container is
+ * needed whole whoever asks, so one is kept from the moment its signature is
+ * there, whatever the limit.
  */
 final class PayloadProbe extends OutputStream {
 
-  /** Enough to recognise a container by its signature. */
+  /** More than it takes to recognise a container. */
   static final int HEAD_LENGTH = 16;
 
   /** The limit of a caller that wants no bytes. */
@@ -22,6 +24,7 @@ final class PayloadProbe extends OutputStream {
   private final byte[] head = new byte[HEAD_LENGTH];
   private final long keepUpTo;
   private long size;
+  private boolean container;
   /** Null when no bytes are wanted, or there were too many. */
   private ByteBlocks kept;
 
@@ -47,11 +50,19 @@ final class PayloadProbe extends OutputStream {
       int at = (int) size;
       System.arraycopy(source, offset, head, at, Math.min(count, HEAD_LENGTH - at));
     }
+    long before = size;
     size += count;
+    if (before < TnefContainer.HEADER_LENGTH && TnefContainer.isTnef(head())) {
+      container = true;
+      if (kept == null) {
+        kept = ByteBlocks.unscanned();
+        kept.write(head, 0, (int) before);
+      }
+    }
     if (kept == null) {
       return;
     }
-    if (size > keepUpTo) {
+    if (size > keepUpTo && !container) {
       kept = null;
     } else {
       kept.write(source, offset, count);
@@ -66,6 +77,11 @@ final class PayloadProbe extends OutputStream {
   /** The payload's first {@link #HEAD_LENGTH} bytes, or all of a shorter one. */
   byte[] head() {
     return Arrays.copyOf(head, (int) Math.min(size, HEAD_LENGTH));
+  }
+
+  /** Whether the payload is a TNEF container, by its signature; one is always kept. */
+  boolean isContainer() {
+    return container;
   }
 
   /** Whether the whole payload is here to be taken. */

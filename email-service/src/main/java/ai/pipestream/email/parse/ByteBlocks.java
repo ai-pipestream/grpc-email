@@ -24,7 +24,9 @@ import java.util.Objects;
 public final class ByteBlocks extends OutputStream {
 
   private static final int MIN_BLOCK = 8 * 1024;
-  private static final int MAX_BLOCK = 256 * 1024;
+  /** Just under 256 KiB: with its header, one of that size leaves a fourth of a G1 region unused. */
+  private static final int MAX_BLOCK = 256 * 1024 - 64;
+  private static final byte[] NOTHING = new byte[0];
   /** The longest array every JVM will allocate. */
   private static final int MAX_ARRAY = Integer.MAX_VALUE - 8;
 
@@ -35,19 +37,20 @@ public final class ByteBlocks extends OutputStream {
   private int length;
   private boolean scannable;
 
-  private ByteBlocks(int firstBlock, boolean scannable) {
-    this.block = new byte[firstBlock];
+  /** Holds nothing until something is written: a call may wait long before that. */
+  private ByteBlocks(boolean scannable) {
+    this.block = NOTHING;
     this.scannable = scannable;
   }
 
   /** For bytes nobody looks at until they are all there. */
   static ByteBlocks unscanned() {
-    return new ByteBlocks(0, false);
+    return new ByteBlocks(false);
   }
 
   /** For bytes that are scanned through {@link #scanned} as they arrive. */
   public static ByteBlocks scannable() {
-    return new ByteBlocks(MIN_BLOCK, true);
+    return new ByteBlocks(true);
   }
 
   /** How many bytes were written. */
@@ -81,7 +84,7 @@ public final class ByteBlocks extends OutputStream {
     Objects.checkFromIndexSize(offset, count, source.length);
     int total = Math.addExact(length, count);
     if (scannable && count > block.length - used) {
-      long doubled = Math.min(2L * block.length, MAX_ARRAY);
+      long doubled = Math.clamp(2L * block.length, MIN_BLOCK, MAX_ARRAY);
       block = Arrays.copyOf(block, (int) Math.max(total, doubled));
     }
     int from = offset;
@@ -127,7 +130,7 @@ public final class ByteBlocks extends OutputStream {
       System.arraycopy(block, 0, all, at, used);
     }
     full.clear();
-    block = new byte[0];
+    block = NOTHING;
     used = 0;
     length = 0;
     return all;
@@ -147,7 +150,7 @@ public final class ByteBlocks extends OutputStream {
         ? UnsafeByteOperations.unsafeWrap(block)
         : ByteString.copyFrom(block, 0, used));
     full.clear();
-    block = new byte[0];
+    block = NOTHING;
     used = 0;
     length = 0;
     return ByteString.copyFrom(parts);

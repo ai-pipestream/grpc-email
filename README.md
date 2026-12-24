@@ -305,13 +305,14 @@ What one `.eml` call needs, to size the bound for a container's heap:
 - **When the upload ends**: the message twice, for the moment in which it is
   put together in one array. A message whose header block never ends is the
   exception: it is searched as it arrives, in an array that grows by
-  doubling, and can take up to three times its size.
+  doubling, and can take up to four times its size.
 - **For an attachment**: nothing in proportion to its size when only listed.
   Its bytes are counted as they are decoded and not kept. With
   `include_attachment_bytes`, the decoded bytes of each attachment under
   `GRPC_EMAIL_MAX_ATTACHMENT_MIB`, until its event has been sent.
-- **For a body part or a `winmail.dat`**: its decoded bytes, because both are
-  read as a whole.
+- **For a `winmail.dat`**: its decoded bytes, because it is read as a whole.
+- **For a body part**: its bytes, its text and its event, together up to five
+  times its size.
 
 A `.msg` is held twice or more: POI reads every property, attachments
 included, into memory of its own.

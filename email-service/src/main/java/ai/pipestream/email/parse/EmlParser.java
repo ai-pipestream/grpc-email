@@ -20,7 +20,6 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
-import java.util.function.Consumer;
 
 /**
  * Walks an RFC 822 MIME tree and streams each leaf the moment it is decoded.
@@ -344,17 +343,13 @@ public final class EmlParser {
       ParseOptions options,
       ParseSink sink,
       WalkState state) {
-    PayloadProbe payload = payload(part, path, options.payloadLimit(), sink::warn);
+    PayloadProbe payload = payload(part, path, options.payloadLimit(), sink);
     byte[] container = null;
-    if (TnefContainer.isTnef(payload.head())) {
+    if (payload.isContainer()) {
       // A winmail.dat is a container, not an attachment anyone can open:
       // its attachments, and its body when the message has none, take its
-      // place. Detected by signature, whatever the part was labelled. Only a
-      // container is needed whole, so only a container that was not kept is
-      // decoded again; what is wrong with its encoding was said already.
-      container = payload.isKept()
-          ? payload.takeArray()
-          : payload(part, path, Long.MAX_VALUE, repeated -> { }).takeArray();
+      // place. Detected by signature, whatever the part was labelled.
+      container = payload.takeArray();
       TnefContainer.Unpacked unpacked = TnefContainer.unpack(
           container, path, !state.bodyEmitted, options, sink, () -> state.attachments++);
       if (unpacked.readable()) {
@@ -411,11 +406,11 @@ public final class EmlParser {
 
   /**
    * Decodes an attachment into a probe that keeps up to {@code keepUpTo} of
-   * its bytes. A damaged transfer encoding must not cost the bytes that did
+   * its bytes, or all of a TNEF container. A damaged transfer encoding must not cost the bytes that did
    * decode: a truncated attachment is still mostly the attachment.
    */
   private static PayloadProbe payload(
-      Part part, String path, long keepUpTo, Consumer<String> warnings) {
+      Part part, String path, long keepUpTo, ParseSink sink) {
     try (InputStream stream = part.getInputStream()) {
       PayloadProbe probe = PayloadProbe.keepingUpTo(keepUpTo);
       stream.transferTo(probe);
@@ -425,13 +420,13 @@ public final class EmlParser {
         // A fresh probe: the refused one counted what came before the damage.
         PayloadProbe probe = PayloadProbe.keepingUpTo(keepUpTo);
         Optional<String> damage = TransferDecoding.recover(part, probe);
-        warnings.accept("attachment payload at part " + path + " has a "
+        sink.warn("attachment payload at part " + path + " has a "
             + damage.orElse("transfer encoding Jakarta Mail refused ("
                 + refused.getMessage() + ")")
             + "; kept the " + probe.size() + " bytes that decoded");
         return probe;
       } catch (IOException | MessagingException unreadable) {
-        warnings.accept("attachment payload at part " + path + " is unreadable: "
+        sink.warn("attachment payload at part " + path + " is unreadable: "
             + unreadable.getMessage());
         return PayloadProbe.keepingUpTo(keepUpTo);
       }

@@ -59,14 +59,17 @@ class AttachmentMemoryTest {
   /** What the program printed; it must have ended well. */
   private List<String> run(String heap, String mode) throws IOException, InterruptedException {
     Path output = directory.resolve(mode + ".txt");
-    Process process = new ProcessBuilder(
+    ProcessBuilder program = new ProcessBuilder(
         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
         "-Xmx" + heap, "-XX:+UseG1GC",
         "-cp", System.getProperty("java.class.path"),
         SmallHeapParse.class.getName(), mode)
         .redirectErrorStream(true)
-        .redirectOutput(output.toFile())
-        .start();
+        .redirectOutput(output.toFile());
+    // With one of these set, the JVM says so in its output, and it could be a heap size.
+    program.environment().keySet().removeAll(
+        List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"));
+    Process process = program.start();
     try {
       assertThat(process.waitFor(120, TimeUnit.SECONDS)).as("the parse ends").isTrue();
     } finally {
