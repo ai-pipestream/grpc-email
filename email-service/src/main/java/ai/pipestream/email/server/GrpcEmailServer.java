@@ -42,10 +42,14 @@ public final class GrpcEmailServer {
         "GRPC_EMAIL_UPLOAD_TIMEOUT_SECONDS",
         (int) EmailParseServiceImpl.DEFAULT_UPLOAD_TIMEOUT.toSeconds(), 1, 86400));
 
+    final long maxUnreadBytes = intFromEnv("GRPC_EMAIL_MAX_UNREAD_MIB",
+        (int) Math.max(1, EmailParseServiceImpl.defaultMaxUnreadBytes() >> 20), 1, 1 << 20)
+        * 1024L * 1024L;
+
     ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     EmailParseServiceImpl service = new EmailParseServiceImpl(
         maxDocumentBytes, maxAttachmentBytes, maxConcurrent, executor, idleTimeout,
-        uploadTimeout);
+        uploadTimeout, maxUnreadBytes);
     HealthStatusManager health = new HealthStatusManager();
     Server server =
         Grpc.newServerBuilderForPort(port, InsecureServerCredentials.create())
@@ -62,7 +66,8 @@ public final class GrpcEmailServer {
     System.out.println("grpc-email " + EmailParseServiceImpl.SERVICE_VERSION
         + " listening on 0.0.0.0:" + port + " (POI " + org.apache.poi.Version.getVersion()
         + ", max " + (maxDocumentBytes >> 20) + " MiB message / "
-        + (maxAttachmentBytes >> 20) + " MiB attachment, " + maxConcurrent
+        + (maxAttachmentBytes >> 20) + " MiB attachment, " + (maxUnreadBytes >> 20)
+        + " MiB unread, " + maxConcurrent
         + " concurrent parses, " + idleTimeout.toSeconds() + " s idle / "
         + uploadTimeout.toSeconds() + " s upload timeout)");
 

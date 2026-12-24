@@ -82,7 +82,7 @@ advertisement the demo shell reads to build its tab bar.
 |---|---|
 | `INVALID_ARGUMENT` | no bytes, no `complete` chunk, a chunk before options, repeated options, headers that never ended, a corrupt or truncated container, structure nested too deeply for a parsing library to follow |
 | `UNIMPLEMENTED` | bytes are not email (including an OLE2 file that is not MAPI) |
-| `RESOURCE_EXHAUSTED` | over the effective byte cap, or a parse that ran out of memory |
+| `RESOURCE_EXHAUSTED` | over the effective byte cap, a parse that ran out of memory, or no room for its events because clients do not read theirs (`GRPC_EMAIL_MAX_UNREAD_MIB`) |
 | `DEADLINE_EXCEEDED` | the upload made no progress for the idle timeout while the server waited for it (empty chunks do not count) |
 | `INTERNAL` | unexpected parser fault |
 
@@ -239,7 +239,8 @@ place (their bytes are handed over so the coordinator can re-parse them).
 | `GRPC_EMAIL_MAX_DOCUMENT_MIB` | `64` | Per-message byte cap (`RESOURCE_EXHAUSTED` above it) |
 | `GRPC_EMAIL_MAX_ATTACHMENT_MIB` | `32` | Per-attachment payload cap for `include_attachment_bytes`; larger attachments are still described, just without their bytes |
 | `GRPC_EMAIL_MAX_CONCURRENT_PARSES` | `max(2, CPU cores)` | Calls admitted at once, upload and parse together; further calls wait, unread |
-| `GRPC_EMAIL_IDLE_TIMEOUT_SECONDS` | `30` | Longest wait for the upload to make progress (options, a chunk with bytes, the complete chunk); an empty chunk does not reset it. Past it the call ends with `DEADLINE_EXCEEDED` and frees its parse slot. A call waiting for a slot is not timed: nobody is reading it yet |
+| `GRPC_EMAIL_MAX_UNREAD_MIB` | 3/4 of the JVM's maximum heap | Events that clients have not read yet, over all calls; they lie outside the heap, where the JVM allows as much memory again. When it is used up, parses wait, and calls that get no room end with `RESOURCE_EXHAUSTED` |
+| `GRPC_EMAIL_IDLE_TIMEOUT_SECONDS` | `30` | Longest wait for the upload to make progress (options, a chunk with bytes, the complete chunk); an empty chunk does not reset it. Past it the call ends with `DEADLINE_EXCEEDED` and frees its parse slot. A call waiting for a slot is not timed: nobody is reading it yet. Also the longest a call waits in all for clients to read, with a second more for each MiB it was sent; past that it ends with `RESOURCE_EXHAUSTED` |
 | `GRPC_EMAIL_UPLOAD_TIMEOUT_SECONDS` | `300` | Longest a call's whole upload may take, counted from the moment it holds its parse slot; past it the call ends with `DEADLINE_EXCEEDED` and frees its slot, however steadily it was sending |
 | `GRPC_EMAIL_METRICS_INTERVAL_SECONDS` | `60` | Metrics line interval, `0` disables |
 
@@ -305,17 +306,34 @@ What one `.eml` call needs, to size the bound for a container's heap:
 - **When the upload ends**: the message twice, for the moment in which it is
   put together in one array. A message whose header block never ends is the
   exception: it is searched as it arrives, in an array that grows by
-  doubling, and can take up to four times its size.
+  doubling, and can take about four times its size, and much more when its
+  lines are very short.
 - **For an attachment**: nothing in proportion to its size when only listed.
   Its bytes are counted as they are decoded and not kept. With
   `include_attachment_bytes`, the decoded bytes of each attachment under
-  `GRPC_EMAIL_MAX_ATTACHMENT_MIB`, until its event has been sent.
+  `GRPC_EMAIL_MAX_ATTACHMENT_MIB`, until its event is sent.
 - **For a `winmail.dat`**: its decoded bytes, because it is read as a whole.
-- **For a body part**: its bytes, its text and its event, together up to five
-  times its size.
+- **For a body part**: its bytes, its text and its event, together about five
+  times its size for plain ASCII text, and up to eight or more otherwise.
 
 A `.msg` is held twice or more: POI reads every property, attachments
 included, into memory of its own.
+
+What a client has not read yet waits in memory outside the heap, and all calls
+together may leave `GRPC_EMAIL_MAX_UNREAD_MIB` there. While there is room, a
+call finishes and gives its slot back however slowly its client reads. When
+the room is used up, a parse waits with its slot, and its message stays in
+memory for as long as it waits. The last quarter is for calls whose client
+keeps up (less than 1 MiB is waiting for it), so clients that do not read
+cannot stop one that does. What an ended call has left unread counts until the
+client has taken all of it or is gone.
+
+A call waits for the idle timeout in all, and one second for each MiB it was
+sent. Then it ends with `RESOURCE_EXHAUSTED` and frees its slot. A client that
+opens many large calls should therefore read them at the same time, or open
+the next one when it has read the last. A connection that never reads keeps
+its share of the room until it is closed; it can hold up large mails for
+others, but not use up the server's memory.
 
 A client that cancels, or whose deadline passes, stops its parse at the next
 part and gives the slot back at once; nothing more is written to it. A
@@ -330,7 +348,7 @@ bytes: once admitted, the whole upload must finish within the upload timeout
 
 ## Tests
 
-`./gradlew test` runs 330 tests with no network and no committed binaries.
+`./gradlew test` runs 345 tests with no network and no committed binaries.
 `./gradlew build` and `./gradlew check` run them a second time with ISO-8859-1
 as the JVM's default charset (`testLatin1Default`), because what a message says
 must not depend on how the server's JVM is set up.

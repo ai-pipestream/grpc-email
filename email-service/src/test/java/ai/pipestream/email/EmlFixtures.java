@@ -278,6 +278,11 @@ final class EmlFixtures {
 
   /** A text body followed by {@code count} small named attachments. */
   static byte[] manyAttachments(int count) throws Exception {
+    return manyAttachments(count, ATTACHMENT_BYTES);
+  }
+
+  /** The same with the given bytes in each attachment. */
+  static byte[] manyAttachments(int count, byte[] payload) throws Exception {
     MimeMessage message = envelope();
     MimeMultipart mixed = new MimeMultipart("mixed");
     MimeBodyPart body = new MimeBodyPart();
@@ -286,7 +291,7 @@ final class EmlFixtures {
     for (int index = 0; index < count; index++) {
       MimeBodyPart attachment = new MimeBodyPart();
       attachment.setDataHandler(new DataHandler(
-          new ByteArrayDataSource(ATTACHMENT_BYTES, "application/pdf")));
+          new ByteArrayDataSource(payload, "application/pdf")));
       attachment.setFileName("exhibit-" + index + ".pdf");
       attachment.setDisposition(Message.ATTACHMENT);
       mixed.addBodyPart(attachment);
