@@ -11,21 +11,20 @@ import ai.pipestream.email.v1.ParseEmailResponse;
 import com.google.protobuf.ByteString;
 import io.grpc.ForwardingServerCall.SimpleForwardingServerCall;
 import io.grpc.Grpc;
-import io.grpc.InsecureChannelCredentials;
 import io.grpc.InsecureServerCredentials;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.Server;
-import io.grpc.ServerBuilder;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
-import io.grpc.inprocess.InProcessChannelBuilder;
-import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -34,41 +33,42 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /**
- * A client decides how fast it reads. The parse must not run ahead of it,
- * because what it sends too early waits in this server's memory, and a client
- * that has stopped reading must not keep a slot. The server has one slot, and
- * the client here takes only the events it asks for.
+ * A client decides how fast it reads. What it has not read waits in this
+ * server's memory, so all calls together may leave only so much there: here
+ * 8 MiB, and a call of 30 MiB does not fit. Up to that, a client that does not
+ * read must not cost anybody else a slot.
  */
+@Timeout(120)
 class SlowReaderTest {
 
-  private static final int ATTACHMENTS = 200;
-  /** The envelope, the body, the attachments and the trailer. */
-  private static final int EVENTS = ATTACHMENTS + 3;
+  private static final long MIB = 1 << 20;
+  private static final long BUDGET = 8 * MIB;
+  private static final int LARGE = 30;
+  /** The envelope, the body and the trailer come on top of the attachments. */
+  private static final int OTHER_EVENTS = 3;
+  /** What the connection takes for a client that does not read. */
+  private static final int WINDOW = 256 << 10;
 
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-  /** What the service handed to gRPC, and how it ended each call. */
-  private final AtomicInteger written = new AtomicInteger();
+  /** The bytes the service handed to gRPC, and how it ended each call. */
+  private final AtomicLong written = new AtomicLong();
   private final BlockingQueue<Status> ended = new LinkedBlockingQueue<>();
+  private final List<ManagedChannel> channels = new ArrayList<>();
   private EmailParseServiceImpl service;
   private Server server;
-  private ManagedChannel channel;
 
-  private void start(Duration idleTimeout) throws Exception {
-    String name = InProcessServerBuilder.generateName();
-    server = serve(InProcessServerBuilder.forName(name), idleTimeout);
-    channel = InProcessChannelBuilder.forName(name).build();
-  }
-
-  private Server serve(ServerBuilder<?> builder, Duration idleTimeout) throws Exception {
-    service = new EmailParseServiceImpl(64L << 20, 2 << 20, 1, executor, idleTimeout);
-    return builder
+  private void start(int slots, Duration idleTimeout, long budget) throws Exception {
+    service = new EmailParseServiceImpl(64 * MIB, 2 * MIB, slots, executor, idleTimeout,
+        EmailParseServiceImpl.DEFAULT_UPLOAD_TIMEOUT, budget);
+    server = Grpc.newServerBuilderForPort(0, InsecureServerCredentials.create())
         .addService(service)
         .intercept(new ServerInterceptor() {
           @Override
@@ -77,7 +77,7 @@ class SlowReaderTest {
             return next.startCall(new SimpleForwardingServerCall<>(call) {
               @Override
               public void sendMessage(R message) {
-                written.incrementAndGet();
+                written.addAndGet(((ParseEmailResponse) message).getSerializedSize());
                 super.sendMessage(message);
               }
 
@@ -96,9 +96,11 @@ class SlowReaderTest {
 
   @AfterEach
   void stop() throws Exception {
-    channel.shutdownNow();
+    for (ManagedChannel channel : channels) {
+      channel.shutdownNow();
+    }
     server.shutdownNow();
-    channel.awaitTermination(5, TimeUnit.SECONDS);
+    server.awaitTermination(5, TimeUnit.SECONDS);
     executor.shutdown();
   }
 
@@ -107,12 +109,18 @@ class SlowReaderTest {
       implements ClientResponseObserver<ParseEmailRequest, ParseEmailResponse> {
     private final List<ParseEmailResponse> events = new CopyOnWriteArrayList<>();
     private final CompletableFuture<Status> status = new CompletableFuture<>();
+    private final CompletableFuture<Void> first = new CompletableFuture<>();
+    private final int initial;
     private ClientCallStreamObserver<ParseEmailRequest> requests;
+
+    private Reader(int initial) {
+      this.initial = initial;
+    }
 
     @Override
     public void beforeStart(ClientCallStreamObserver<ParseEmailRequest> requests) {
       this.requests = requests;
-      requests.disableAutoRequestWithInitial(1);
+      requests.disableAutoRequestWithInitial(initial);
     }
 
     private void take(int count) {
@@ -122,6 +130,7 @@ class SlowReaderTest {
     @Override
     public void onNext(ParseEmailResponse event) {
       events.add(event);
+      first.complete(null);
     }
 
     @Override
@@ -139,9 +148,20 @@ class SlowReaderTest {
     }
   }
 
-  /** Uploads a whole message; the reader takes one event. */
+  /** Uploads a whole message on a connection of its own; the reader takes one event. */
   private Reader call(byte[] message) {
-    Reader reader = new Reader();
+    return call(message, 1);
+  }
+
+  private Reader call(byte[] message, int first) {
+    // A window of a fixed size, so that what the connection takes for a client
+    // that does not read is known.
+    ManagedChannel channel = NettyChannelBuilder.forTarget("127.0.0.1:" + server.getPort())
+        .usePlaintext()
+        .flowControlWindow(WINDOW)
+        .build();
+    channels.add(channel);
+    Reader reader = new Reader(first);
     EmailParseServiceGrpc.newStub(channel).parseEmail(reader);
     reader.requests.onNext(ParseEmailRequest.newBuilder()
         .setOptions(ParseEmailOptions.newBuilder()
@@ -157,95 +177,172 @@ class SlowReaderTest {
     return reader;
   }
 
-  /** Waits until the parse has written all it will for now. */
-  private int writtenAtRest() throws InterruptedException {
-    int before = -1;
-    int now = written.get();
+  private static byte[] mail(int mebibytes) throws Exception {
+    return EmlFixtures.manyAttachments(mebibytes, new byte[(int) MIB]);
+  }
+
+  /** Waits until the parses have written all they will for now. */
+  private long writtenAtRest() throws InterruptedException {
+    long before = -1;
+    long now = written.get();
     while (now == 0 || now != before) {
-      Thread.sleep(300);
+      Thread.sleep(500);
       before = now;
       now = written.get();
     }
     return now;
   }
 
+  private void waitUntilNothingIsUnread() throws InterruptedException {
+    long giveUp = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    while (service.unreadBytes() > 0) {
+      assertThat(System.nanoTime()).as("bytes still counted: " + service.unreadBytes())
+          .isLessThan(giveUp);
+      Thread.sleep(10);
+    }
+  }
+
   @Test
-  @DisplayName("the parse waits for a client that does not read, and sends it everything later")
-  void theParseWaitsForItsClient() throws Exception {
-    start(Duration.ofSeconds(30));
-    Reader reader = call(EmlFixtures.manyAttachments(ATTACHMENTS));
-    assertThat(writtenAtRest()).as("events in this server's memory").isLessThanOrEqualTo(3);
+  @DisplayName("while there is room, a client that does not read costs nobody a slot")
+  void anUnreadCallGivesItsSlotBack() throws Exception {
+    start(1, Duration.ofMinutes(10), 1000 * MIB);
+    List<Reader> unread = List.of(call(mail(LARGE)), call(mail(LARGE)), call(mail(LARGE)));
+    Reader next = call(EmlFixtures.plainText());
+    next.take(10);
+    assertThat(next.code()).isEqualTo(Status.Code.OK);
 
-    reader.take(50);
-    assertThat(writtenAtRest()).as("as many as were asked for, and a few").isBetween(51, 53);
+    // Read one after the other, as a simple client does.
+    for (Reader reader : unread) {
+      reader.take(LARGE + OTHER_EVENTS);
+      assertThat(reader.code()).isEqualTo(Status.Code.OK);
+      assertThat(reader.events).hasSize(LARGE + OTHER_EVENTS);
+    }
+    waitUntilNothingIsUnread();
+  }
 
-    reader.take(EVENTS);
+  @Test
+  @DisplayName("a parse waits when the room is used up, and sends everything once it is read")
+  void aParseWaitsForRoom() throws Exception {
+    start(1, Duration.ofMinutes(10), BUDGET);
+    Reader reader = call(mail(LARGE));
+    assertThat(writtenAtRest()).as("bytes for a client that does not read")
+        .isGreaterThan(BUDGET / 2).isLessThanOrEqualTo(BUDGET);
+
+    reader.take(5);
+    assertThat(writtenAtRest()).as("a few more").isLessThanOrEqualTo(BUDGET + 5 * MIB + WINDOW);
+
+    reader.take(LARGE);
     assertThat(reader.code()).isEqualTo(Status.Code.OK);
-    assertThat(reader.events).hasSize(EVENTS);
+    assertThat(reader.events).hasSize(LARGE + OTHER_EVENTS);
     assertThat(reader.events.getFirst().hasEmailInfo()).isTrue();
     assertThat(reader.events.get(1).hasBodyPart()).isTrue();
-    assertThat(reader.events.subList(2, EVENTS - 1).stream()
+    assertThat(reader.events.subList(2, LARGE + 2).stream()
         .map(event -> event.getAttachment().getIndex()).toList())
         .as("every attachment, in order")
-        .isEqualTo(IntStream.range(0, ATTACHMENTS).boxed().toList());
+        .isEqualTo(IntStream.range(0, LARGE).boxed().toList());
     assertThat(reader.events.getLast().hasStatus()).isTrue();
+    waitUntilNothingIsUnread();
   }
 
   @Test
-  @DisplayName("over a real connection the parse waits by the bytes that are left to send")
-  void bytesLeftToSendAreBounded() throws Exception {
-    server = serve(Grpc.newServerBuilderForPort(0, InsecureServerCredentials.create()),
-        Duration.ofSeconds(30));
-    channel = Grpc.newChannelBuilder(
-        "127.0.0.1:" + server.getPort(), InsecureChannelCredentials.create()).build();
-    int attachments = 30;
-    Reader reader = call(EmlFixtures.manyAttachments(attachments, new byte[1 << 20]));
-    // One MiB waits here at most before the next event is added, and the
-    // connection's own window takes about as much.
-    assertThat(writtenAtRest()).isLessThanOrEqualTo(8);
+  @DisplayName("calls that have ended count until they are read, so no number of them adds up")
+  void endedCallsStillCount() throws Exception {
+    start(4, Duration.ofMillis(300), BUDGET);
+    List<Reader> unread = new ArrayList<>();
+    for (int call = 0; call < 12; call++) {
+      unread.add(call(mail(3)));
+    }
+    for (int call = 0; call < 12; call++) {
+      assertThat(ended.poll(30, TimeUnit.SECONDS)).as("call " + call + " ended").isNotNull();
+    }
+    assertThat(written.get()).as("bytes for clients that do not read")
+        .isLessThanOrEqualTo(BUDGET + 12 * WINDOW);
+    assertThat(service.unreadBytes()).isGreaterThan(BUDGET / 2);
 
-    reader.take(attachments + 3);
-    assertThat(reader.code()).isEqualTo(Status.Code.OK);
-    assertThat(reader.events).hasSize(attachments + 3);
-  }
-
-  @Test
-  @DisplayName("a call keeps its slot until the client has taken what went before the trailer")
-  void theSlotIsKeptUntilTheEventsAreTaken() throws Exception {
-    start(Duration.ofSeconds(30));
-    Reader reader = call(EmlFixtures.plainText());
-    writtenAtRest();
-    Reader next = call(EmlFixtures.plainText());
-    next.take(10);
-    Thread.sleep(300);
-    assertThat(next.events).as("the one slot is taken").isEmpty();
-
-    reader.take(10);
-    assertThat(reader.code()).isEqualTo(Status.Code.OK);
+    for (Reader reader : unread) {
+      reader.take(10);
+      assertThat(reader.code()).isIn(Status.Code.OK, Status.Code.RESOURCE_EXHAUSTED);
+    }
+    waitUntilNothingIsUnread();
+    Reader next = call(mail(LARGE));
+    next.take(LARGE + OTHER_EVENTS);
     assertThat(next.code()).isEqualTo(Status.Code.OK);
   }
 
   @Test
-  @DisplayName("a client that stops reading ends DEADLINE_EXCEEDED and frees its slot")
-  void aClientThatStopsReadingFreesItsSlot() throws Exception {
-    start(Duration.ofMillis(500));
-    call(EmlFixtures.manyAttachments(ATTACHMENTS));
+  @DisplayName("a call that gets no room ends RESOURCE_EXHAUSTED and frees its slot")
+  void aCallWithoutRoomEnds() throws Exception {
+    start(1, Duration.ofMillis(500), BUDGET);
+    Reader reader = call(mail(LARGE));
     Status status = ended.poll(30, TimeUnit.SECONDS);
     assertThat(status).as("the call ended").isNotNull();
-    assertThat(status.getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
-    assertThat(status.getDescription()).contains("the client did not take").contains("500 ms");
+    assertThat(status.getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    assertThat(status.getDescription())
+        .contains("its clients have not taken").contains("read all open calls");
 
-    Reader next = call(EmlFixtures.plainText());
-    next.take(10);
+    // The status waits behind what was sent, so ending the call freed nothing.
+    Thread.sleep(300);
+    assertThat(service.unreadBytes()).isGreaterThan(BUDGET / 2);
+
+    // The room that is left is for a client that reads.
+    Reader next = call(mail(LARGE));
+    next.take(LARGE + OTHER_EVENTS);
     assertThat(next.code()).isEqualTo(Status.Code.OK);
     assertThat(service.metrics().render()).contains("parsed=1,rejected=1,failed=0}");
+
+    reader.take(LARGE + OTHER_EVENTS);
+    assertThat(reader.code()).as("what was sent, and then why it stops")
+        .isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    assertThat(reader.events).hasSizeBetween(3, 12);
+    waitUntilNothingIsUnread();
   }
 
   @Test
-  @DisplayName("cancelling while the parse waits for the client frees the slot at once")
+  @DisplayName("an envelope or a body that is not read counts like an attachment")
+  void everyUnreadEventCounts() throws Exception {
+    start(1, Duration.ofMinutes(10), 1000 * MIB);
+    int lines = 3 * (int) MIB / 17;
+    String headers = "From: a@example.com\r\nTo: b@example.com\r\n";
+    for (String mail : List.of(
+        headers + "Subject: long\r\n" + " A line of text\r\n".repeat(lines / 2) + "\r\nshort\r\n",
+        headers + "Subject: short\r\n\r\n" + "A line of text.\r\n".repeat(lines))) {
+      Reader reader = call(mail.getBytes(StandardCharsets.UTF_8), 0);
+      Status status = ended.poll(30, TimeUnit.SECONDS);
+      assertThat(status).isNotNull();
+      assertThat(status.isOk()).as(status.toString()).isTrue();
+      Thread.sleep(300);
+      assertThat(service.unreadBytes()).isGreaterThan(2 * MIB);
+
+      reader.take(OTHER_EVENTS);
+      assertThat(reader.code()).isEqualTo(Status.Code.OK);
+      waitUntilNothingIsUnread();
+    }
+  }
+
+  @Test
+  @DisplayName("a client that is less than 1 MiB behind keeps up, and gets the room kept for it")
+  void aClientALittleBehindKeepsUp() throws Exception {
+    start(2, Duration.ofMinutes(10), BUDGET);
+    Reader unread = call(mail(LARGE));
+    long before = writtenAtRest();
+
+    Reader reader = call(EmlFixtures.manyAttachments(60, new byte[100 << 10]));
+    reader.first.get(30, TimeUnit.SECONDS);
+    // The connection takes 256 KiB of it. gRPC's own mark, of 32 KiB, would
+    // stop the parse soon after that.
+    assertThat(writtenAtRest() - before).as("bytes for the client that is a little behind")
+        .isBetween(MIB, MIB + 2 * WINDOW + (200 << 10));
+
+    reader.take(60 + OTHER_EVENTS);
+    assertThat(reader.code()).isEqualTo(Status.Code.OK);
+    assertThat(unread.status).isNotDone();
+  }
+
+  @Test
+  @DisplayName("cancelling while the parse waits frees the slot and the room at once")
   void cancellingEndsTheWait() throws Exception {
-    start(Duration.ofMinutes(10));
-    Reader reader = call(EmlFixtures.manyAttachments(ATTACHMENTS));
+    start(1, Duration.ofMinutes(10), BUDGET);
+    Reader reader = call(mail(LARGE));
     writtenAtRest();
     reader.requests.cancel("the client gave up", null);
 
@@ -253,5 +350,6 @@ class SlowReaderTest {
     next.take(10);
     assertThat(next.code()).isEqualTo(Status.Code.OK);
     assertThat(service.metrics().render()).contains("parsed=1,rejected=0,failed=0}");
+    waitUntilNothingIsUnread();
   }
 }
