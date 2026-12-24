@@ -366,8 +366,8 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
      * has seen the whole stream, then the document goes out ahead of it. The
      * status stays last, because its arrival is what makes the parse a
      * success and nothing may follow it. It waits until the client has taken
-     * the events before it, because the call gives its slot back right after,
-     * and nothing would count what it still held then.
+     * most of what went before it, because the call gives its slot back right
+     * after, and nothing would count what it still held then.
      *
      * <p>The message bytes come in whole rather than as a length because the
      * fold fingerprints them for {@code DocumentOrigin.binary_hash}. They are
@@ -478,6 +478,7 @@ public final class EmailParseServiceImpl extends EmailParseServiceGrpc.EmailPars
       if (call != null) {
         call.setOnCancelHandler(this::cancel);
         call.setOnReadyHandler(pace::changed);
+        call.setOnReadyThreshold(OutboundPace.BYTES_AHEAD);
         call.disableAutoRequest();
         // The options message is read straight away; chunks wait for a slot.
         armIdleTimer();

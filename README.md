@@ -239,7 +239,7 @@ place (their bytes are handed over so the coordinator can re-parse them).
 | `GRPC_EMAIL_MAX_DOCUMENT_MIB` | `64` | Per-message byte cap (`RESOURCE_EXHAUSTED` above it) |
 | `GRPC_EMAIL_MAX_ATTACHMENT_MIB` | `32` | Per-attachment payload cap for `include_attachment_bytes`; larger attachments are still described, just without their bytes |
 | `GRPC_EMAIL_MAX_CONCURRENT_PARSES` | `max(2, CPU cores)` | Calls admitted at once, upload and parse together; further calls wait, unread |
-| `GRPC_EMAIL_IDLE_TIMEOUT_SECONDS` | `30` | Longest wait for the upload to make progress (options, a chunk with bytes, the complete chunk); an empty chunk does not reset it. Past it the call ends with `DEADLINE_EXCEEDED` and frees its parse slot. A call waiting for a slot is not timed: nobody is reading it yet |
+| `GRPC_EMAIL_IDLE_TIMEOUT_SECONDS` | `30` | Longest wait for the upload to make progress (options, a chunk with bytes, the complete chunk); an empty chunk does not reset it. Also the longest wait for a client to take what it was sent, with a second more for each 64 KiB. Past it the call ends with `DEADLINE_EXCEEDED` and frees its parse slot. A call waiting for a slot is not timed: nobody is reading it yet |
 | `GRPC_EMAIL_UPLOAD_TIMEOUT_SECONDS` | `300` | Longest a call's whole upload may take, counted from the moment it holds its parse slot; past it the call ends with `DEADLINE_EXCEEDED` and frees its slot, however steadily it was sending |
 | `GRPC_EMAIL_METRICS_INTERVAL_SECONDS` | `60` | Metrics line interval, `0` disables |
 
@@ -305,17 +305,29 @@ What one `.eml` call needs, to size the bound for a container's heap:
 - **When the upload ends**: the message twice, for the moment in which it is
   put together in one array. A message whose header block never ends is the
   exception: it is searched as it arrives, in an array that grows by
-  doubling, and can take up to four times its size.
+  doubling, and can take about four times its size, and much more when its
+  lines are very short.
 - **For an attachment**: nothing in proportion to its size when only listed.
   Its bytes are counted as they are decoded and not kept. With
   `include_attachment_bytes`, the decoded bytes of each attachment under
-  `GRPC_EMAIL_MAX_ATTACHMENT_MIB`, until its event has been sent.
+  `GRPC_EMAIL_MAX_ATTACHMENT_MIB`, until the client has taken its event.
 - **For a `winmail.dat`**: its decoded bytes, because it is read as a whole.
-- **For a body part**: its bytes, its text and its event, together up to five
-  times its size.
+- **For a body part**: its bytes, its text and its event, together about five
+  times its size for plain ASCII text, and up to eight or more otherwise.
 
 A `.msg` is held twice or more: POI reads every property, attachments
 included, into memory of its own.
+
+The parse waits for its client: once more than 1 MiB of events waits to be
+sent, the next one is not written before the client has taken some. A client
+that reads slowly keeps 1 MiB and one event in memory here, not a whole
+message, and keeps its slot for as long as it reads. The slot comes back when
+less than 1 MiB is left to send; that stays in memory until the client has
+taken it or is gone.
+
+A client that does not read at all is ended with `DEADLINE_EXCEEDED` and its
+slot freed, after the idle timeout and one second for each 64 KiB that was
+sent and has not left, so that a slow line may take a large attachment.
 
 A client that cancels, or whose deadline passes, stops its parse at the next
 part and gives the slot back at once; nothing more is written to it. A
@@ -330,7 +342,7 @@ bytes: once admitted, the whole upload must finish within the upload timeout
 
 ## Tests
 
-`./gradlew test` runs 330 tests with no network and no committed binaries.
+`./gradlew test` runs 340 tests with no network and no committed binaries.
 `./gradlew build` and `./gradlew check` run them a second time with ISO-8859-1
 as the JVM's default charset (`testLatin1Default`), because what a message says
 must not depend on how the server's JVM is set up.

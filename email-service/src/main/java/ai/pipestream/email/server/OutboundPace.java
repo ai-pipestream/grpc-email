@@ -11,15 +11,22 @@ import java.util.function.BooleanSupplier;
 /**
  * Keeps one parse from running ahead of the client that reads it. gRPC takes
  * every event it is handed and holds what the client has no room for, without
- * a bound, so the parse waits here until most of what it sent has left.
+ * a bound, so the parse waits here until fewer than {@value #BYTES_AHEAD} bytes
+ * are left.
  *
  * <p>The wait ends when the client takes the events, when the call is
  * cancelled, or when the client has taken too long. The transport only tells
- * when nearly everything has left, not how much has, so the time allowed
+ * when there is room again, not how much has left, so the time allowed
  * grows with what was sent: a client on a slow line may take an attachment of
  * many megabytes at {@value #SLOWEST_BYTES_PER_SECOND} bytes a second.
  */
 final class OutboundPace {
+
+  /**
+   * How many bytes may wait for the client before the parse does. The parse
+   * goes on decoding meanwhile, so a client that keeps up is not slowed.
+   */
+  static final int BYTES_AHEAD = 1 << 20;
 
   /** The slowest client that is waited for, however large the event. */
   static final long SLOWEST_BYTES_PER_SECOND = 64 * 1024;

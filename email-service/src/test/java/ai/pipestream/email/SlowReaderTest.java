@@ -10,9 +10,13 @@ import ai.pipestream.email.v1.ParseEmailRequest;
 import ai.pipestream.email.v1.ParseEmailResponse;
 import com.google.protobuf.ByteString;
 import io.grpc.ForwardingServerCall.SimpleForwardingServerCall;
+import io.grpc.Grpc;
+import io.grpc.InsecureChannelCredentials;
+import io.grpc.InsecureServerCredentials;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.Server;
+import io.grpc.ServerBuilder;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
@@ -31,6 +35,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -56,9 +61,14 @@ class SlowReaderTest {
   private ManagedChannel channel;
 
   private void start(Duration idleTimeout) throws Exception {
-    service = new EmailParseServiceImpl(4L << 20, 64 * 1024, 1, executor, idleTimeout);
     String name = InProcessServerBuilder.generateName();
-    server = InProcessServerBuilder.forName(name)
+    server = serve(InProcessServerBuilder.forName(name), idleTimeout);
+    channel = InProcessChannelBuilder.forName(name).build();
+  }
+
+  private Server serve(ServerBuilder<?> builder, Duration idleTimeout) throws Exception {
+    service = new EmailParseServiceImpl(64L << 20, 2 << 20, 1, executor, idleTimeout);
+    return builder
         .addService(service)
         .intercept(new ServerInterceptor() {
           @Override
@@ -79,9 +89,9 @@ class SlowReaderTest {
             }, headers);
           }
         })
+        .maxInboundMessageSize(64 << 20)
         .build()
         .start();
-    channel = InProcessChannelBuilder.forName(name).build();
   }
 
   @AfterEach
@@ -134,7 +144,9 @@ class SlowReaderTest {
     Reader reader = new Reader();
     EmailParseServiceGrpc.newStub(channel).parseEmail(reader);
     reader.requests.onNext(ParseEmailRequest.newBuilder()
-        .setOptions(ParseEmailOptions.newBuilder().setDocumentId("slow reader"))
+        .setOptions(ParseEmailOptions.newBuilder()
+            .setDocumentId("slow reader")
+            .setIncludeAttachmentBytes(true))
         .build());
     reader.requests.onNext(ParseEmailRequest.newBuilder()
         .setChunk(EmailChunk.newBuilder()
@@ -175,8 +187,26 @@ class SlowReaderTest {
     assertThat(reader.events.subList(2, EVENTS - 1).stream()
         .map(event -> event.getAttachment().getIndex()).toList())
         .as("every attachment, in order")
-        .isEqualTo(java.util.stream.IntStream.range(0, ATTACHMENTS).boxed().toList());
+        .isEqualTo(IntStream.range(0, ATTACHMENTS).boxed().toList());
     assertThat(reader.events.getLast().hasStatus()).isTrue();
+  }
+
+  @Test
+  @DisplayName("over a real connection the parse waits by the bytes that are left to send")
+  void bytesLeftToSendAreBounded() throws Exception {
+    server = serve(Grpc.newServerBuilderForPort(0, InsecureServerCredentials.create()),
+        Duration.ofSeconds(30));
+    channel = Grpc.newChannelBuilder(
+        "127.0.0.1:" + server.getPort(), InsecureChannelCredentials.create()).build();
+    int attachments = 30;
+    Reader reader = call(EmlFixtures.manyAttachments(attachments, new byte[1 << 20]));
+    // One MiB waits here at most before the next event is added, and the
+    // connection's own window takes about as much.
+    assertThat(writtenAtRest()).isLessThanOrEqualTo(8);
+
+    reader.take(attachments + 3);
+    assertThat(reader.code()).isEqualTo(Status.Code.OK);
+    assertThat(reader.events).hasSize(attachments + 3);
   }
 
   @Test
